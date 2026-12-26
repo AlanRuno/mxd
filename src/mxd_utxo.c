@@ -1,6 +1,7 @@
 #include "mxd_logging.h"
 
 #include "../include/mxd_utxo.h"
+#include "../include/mxd_state_view.h"
 #include "../include/mxd_crypto.h"
 #include "../include/mxd_endian.h"
 #include <stdio.h>
@@ -1081,4 +1082,113 @@ int mxd_compact_utxo_db(void) {
     }
     
     return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * UTXO access through a state view (protocol v12 block application).
+ *
+ * Same keys and the same record layout as the direct functions above, read
+ * and written through the view so a block's changes stay out of the database
+ * until the whole block has been validated.
+ * ------------------------------------------------------------------------- */
+
+// Digest of the unspent outputs this node holds, for comparing nodes.
+//
+// Every unspent output record, in key order, is folded into a running
+// SHA-512: acc = SHA-512(acc || SHA-512(record)), starting from 64 zero bytes.
+// Spent records are left out: they may have been pruned on one node and not
+// on another. Two nodes with the same digest hold the same unspent outputs
+// (owner, amount and multi-signature terms included).
+int mxd_utxo_unspent_digest(uint8_t digest[64], uint64_t *count, mxd_amount_t *total) {
+    if (!digest || !mxd_get_rocksdb_db()) return -1;
+    rocksdb_iterator_t *it = rocksdb_create_iterator(mxd_get_rocksdb_db(), mxd_get_rocksdb_readoptions());
+    if (!it) return -1;
+
+    uint8_t acc[128];
+    memset(acc, 0, sizeof(acc));
+    uint64_t n = 0;
+    mxd_amount_t sum = 0;
+    int rc = 0;
+    for (rocksdb_iter_seek(it, "utxo:", 5); rocksdb_iter_valid(it); rocksdb_iter_next(it)) {
+        size_t klen = 0, vlen = 0;
+        const char *k = rocksdb_iter_key(it, &klen);
+        if (klen < 5 || memcmp(k, "utxo:", 5) != 0) break;
+        const char *v = rocksdb_iter_value(it, &vlen);
+        mxd_utxo_t utxo;
+        memset(&utxo, 0, sizeof(utxo));
+        if (deserialize_utxo((const uint8_t *)v, vlen, &utxo) != 0) {
+            rc = -1;
+            break;
+        }
+        int spent = utxo.is_spent ? 1 : 0;
+        mxd_amount_t amount = utxo.amount;
+        mxd_free_utxo(&utxo);
+        if (spent) continue;
+
+        uint8_t next[64];
+        if (mxd_sha512((const uint8_t *)v, vlen, acc + 64) != 0 ||
+            mxd_sha512(acc, sizeof(acc), next) != 0) {
+            rc = -1;
+            break;
+        }
+        memcpy(acc, next, 64);
+        sum += amount;
+        n++;
+    }
+    char *err = NULL;
+    rocksdb_iter_get_error(it, &err);
+    if (err) {
+        free(err);
+        rc = -1;
+    }
+    rocksdb_iter_destroy(it);
+    if (rc != 0) return -1;
+
+    memcpy(digest, acc, 64);
+    if (count) *count = n;
+    if (total) *total = sum;
+    return 0;
+}
+
+int mxd_utxo_view_get(mxd_state_view_t *view, const uint8_t tx_hash[64], uint32_t output_index,
+                      mxd_utxo_t *utxo) {
+    if (!view || !tx_hash || !utxo) return -1;
+
+    uint8_t key[5 + 64 + sizeof(uint32_t)];
+    size_t key_len;
+    create_utxo_key(tx_hash, output_index, key, &key_len);
+
+    uint8_t *value = NULL;
+    size_t value_len = 0;
+    int rc = mxd_state_view_get(view, key, key_len, &value, &value_len);
+    if (rc != 0) return rc;          /* 1 = no such output, -1 = error */
+
+    rc = deserialize_utxo(value, value_len, utxo);
+    free(value);
+    return rc == 0 ? 0 : -1;
+}
+
+int mxd_utxo_view_put(mxd_state_view_t *view, const mxd_utxo_t *utxo) {
+    if (!view || !utxo) return -1;
+
+    uint8_t key[5 + 64 + sizeof(uint32_t)];
+    size_t key_len;
+    create_utxo_key(utxo->tx_hash, utxo->output_index, key, &key_len);
+
+    uint8_t *data = NULL;
+    size_t data_len = 0;
+    if (serialize_utxo(utxo, &data, &data_len) != 0) return -1;
+
+    /* Secondary index: owner address -> output, empty value. */
+    uint8_t pubkey_key[7 + 32 + 64 + sizeof(uint32_t)];
+    size_t pubkey_key_len;
+    create_pubkey_hash_key(utxo->owner_key, pubkey_key, &pubkey_key_len);
+    memcpy(pubkey_key + pubkey_key_len, utxo->tx_hash, 64);
+    memcpy(pubkey_key + pubkey_key_len + 64, &utxo->output_index, sizeof(uint32_t));
+    pubkey_key_len += 64 + sizeof(uint32_t);
+
+    int rc = mxd_state_view_put(view, key, key_len, data, data_len);
+    if (rc == 0) rc = mxd_state_view_put(view, pubkey_key, pubkey_key_len, NULL, 0);
+    free(data);
+    return rc;
 }

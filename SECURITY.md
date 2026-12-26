@@ -57,10 +57,10 @@ Out of scope:
 
 | Component | Deployed value | Source in this repository |
 |-----------|----------------|---------------------------|
-| MXD mainnet | `chain_id 0x4D580001`, protocol v7 (v8 activates at height 100), five validators operated by Runo Networks. Public read API and `POST /transaction` on port 8080; `/wallet/*` disabled; admin routes gated by bearer token or signature quorum. | `src/`, `include/mxd_protocol_version.h`, `docs/standards/` |
+| MXD mainnet | `chain_id 0x4D580001`, protocol v12 (active from block 60), five validators operated by Runo Networks; validator admission is restricted to the list in `src/mxd_protocol_version.c` (MXD-CONS-01 §4.3). Public read API and `POST /transaction` on port 8080; P2P on port 8000 open between the validators only; `/wallet/*` disabled; admin routes gated by bearer token or signature quorum. | `src/`, `include/mxd_protocol_version.h`, `docs/standards/` |
 | Bridge contract | `MXDBridgeV3` at `0xCae102064d8E9e13d5b48F38bAc53d1155B331B4` (BSC, chain id 56), launched 2026-05-18, immutable. EIP-712 domain `MXDBridge` / `3`. Admin actions need K-of-N operator signatures; the current `threshold()` and `operatorCount()` are readable on-chain. | `contracts/contracts/MXDBridgeV3.sol` (the deployed bytecode predates the `safeTransfer` fix listed in the changelog) |
 | Bridged token | Denarius MXD (BNBMXD) `0xdf1f7AdF59a178BA83f6140a4930cf3BEB7b73BF`, 9 decimals, ownership renounced; deposited tokens are burned. | Not in this repository (pre-existing ERC-20) |
-| Mint attestation | 3-of-5 Dilithium5 oracle quorum, verified by every node during block validation. | `docs/MAINNET_ORACLE_SET.md`, `docs/standards/MXD-API-01-bridge-oracle-attestation.md` |
+| Mint attestation | 3-of-5 Dilithium5 oracle quorum, verified by every node during block validation against the oracle set recorded on chain (mainnet block 54). | `docs/MAINNET_ORACLE_SET.md`, `docs/standards/MXD-API-01-bridge-oracle-attestation.md` |
 
 Earlier bridge contracts are retired. Findings against them are out of scope unless they
 also affect `MXDBridgeV3`.
@@ -87,6 +87,11 @@ We thank the following researchers for responsibly disclosed findings:
 - **ibnu76** (2026-09-04) — `MXDBridgeV3.recoverToken` used a raw `IERC20.transfer`
   whose `false` return value was ignored; fixed with `SafeERC20.safeTransfer` plus
   regression tests (2026-09-29).
+- **nonbangkok** (2026-12-25, 2026-12-26) — in v0.4.0 and earlier, transactions received
+  over P2P entered blocks without validation, value conservation was not overflow-checked
+  when a block was applied, outputs were stored under the unverified `tx_hash` field of the
+  wire format, and a node stored the next block a peer sent without verifying its proposer
+  or its signatures; fixed in v0.5.0.
 
 ## Hardening philosophy
 

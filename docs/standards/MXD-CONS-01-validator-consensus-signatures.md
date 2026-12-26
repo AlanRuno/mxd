@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | **Status** | Draft |
-| **Version** | 1.4.0 |
+| **Version** | 1.5.0 |
 | **Created** | 2026-05-06 |
-| **Updated** | 2026-11-04 |
+| **Updated** | 2026-12-03 |
 | **Author(s)** | MXD Project |
 | **Requires** | MXD-01, MXD-03 |
 
@@ -23,7 +23,7 @@ All three use distinct domain tags from the MXD-00 Domain-Tag Registry (`"MXD-CO
 
 | Term | Meaning |
 |---|---|
-| `block_hash` | The 64-byte SHA-512 hash of the block header (excluding the validation_chain itself, the validator_signatures field, and the total_supply field). From block-protocol v11 the hashed header also includes `proposer_id` (MXD-00 block-version registry, row 11), so two proposals with identical content from different proposers are distinct blocks. |
+| `block_hash` | The 64-byte SHA-512 hash of the block header (excluding the validation_chain itself, the validator_signatures field, and the total_supply field). From block-protocol v11 the hashed header also includes `proposer_id` (MXD-00 block-version registry, row 11), so two proposals with identical content from different proposers are distinct blocks. From block-protocol v12 it also includes `height` and `membership_root`, a root over the JOIN/EVICT entries (§3.6). |
 | `chain_position` | The 0-based index of a signature within a block's `validation_chain` array. |
 | `chain_hash` | A cumulative cryptographic commitment over all prior signatures in a validation chain. Defined in §3.1. |
 | `addr32` | The 32-byte MXD-01 address of the signing validator. |
@@ -114,6 +114,62 @@ The rule is evaluated from the chain content and the committed order alone; it d
 
 **Properties.** With `N` validators and `f` of them offline, the chain reaches `N - f` signatures after at most `10 s` per offline validator (`f · SKIP_MS` in total), so quorum (`⌈2N/3⌉`) is reached whenever `f ≤ N - ⌈2N/3⌉` (one offline validator out of five). Two live validators can still race for a position when the lower-ranked signature is delayed in flight by more than `SKIP_MS`; the resulting chains for one block MUST converge: a node holding signer `X` at position `K` that receives a valid signature by `Y` for the same position, with `rank(Y) < rank(X)` on the shared prefix `0..K-1`, replaces `X` by `Y` and discards its positions `> K` (the displaced validators sign again on the adopted chain); a competing signature of equal or higher rank is ignored. The rule applies to single gossiped signatures and to whole chains received during catch-up, so every node ends on the chain whose signer at the first differing position has the lowest rank. The proposer-side "skip" timer of v5 (`MXD_VALIDATOR_SIGN_TIMEOUT_MS`) only affected what the proposer waited for and is superseded by this rule.
 
+### 3.6 Block acceptance (protocol v12)
+
+Up to v11 the rules of §3.3–§3.5 were applied when a *signature* was admitted. A *block* was applied to the state as soon as its hash matched, and its validation chain was checked afterwards, if at all. From v12, for every block at or above the v12 activation height of the network (MXD-00 block-version registry, row 12), the rules below decide whether the block is valid. They are evaluated before any state is touched, on every path a block can arrive by (unsolicited, sync, fork candidate, re-store with more signatures, the proposer's own block), and a block that fails any of them is rejected, not logged.
+
+Let `B` be the block, `H` its height, and `P` its **parent**: the block whose hash is `B.prev_block_hash`, read by hash. `P` is not "the block the height index holds at `H-1`"; for a block on another branch the two differ.
+
+1. **Version.** `B.version` MUST be the version required at `H` on the network.
+2. **Identity.** `B.block_hash` MUST be the hash of the header (v12 preimage below). `merkle_root`, `contracts_state_root` and `validator_scores_root` MUST equal the values recomputed from the transactions and the `validator_scores` entries `B` carries. Every transaction entry of `B` MUST be the exact encoding of a transaction whose identifier is the hash of its content, and no entry may appear twice. Both conditions hold for every block the transaction rules accept; they are checked with the roots so that a body is judged before the block is kept in any form, independently of the root construction below.
+3. **Parent.** `P` MUST be stored and `P.height` MUST be `H - 1`. A block whose parent is not known is not evaluated; it is never accepted without it. When `P` is below the v12 activation height (the parent of the first v12 block), the copy of `P` a node holds MUST hash to `B.prev_block_hash` and its roots MUST match its content, because its `validator_scores` are the order `B` is judged against; a node whose copy does not cannot evaluate `B` and must fetch `P` again.
+4. **Committed order.** The committed order of `B` is the ranking of `P.validator_scores` (`chain_score` descending, address ascending; §3.5). If `P` commits no scores, `B` is invalid. `B` MUST itself commit an order for its children: a block whose `validator_scores` yield no ranking is invalid, since nothing valid could follow it.
+5. **Proposer.** With `n` the size of that order, `B.proposer_id` MUST be `order[(H mod n + r) mod n]` for some `r` in `0..9` (the primary and its `MXD_MAX_FALLBACK_RETRIES` fallbacks).
+6. **Signatures.** `B` MUST carry at least one signature. `validation_chain[i].chain_position` MUST be `i`. Position 0 MUST be signed by `B.proposer_id`. Every signer MUST belong to the committed order, no signer may appear twice, and positions `K ≥ 1` MUST satisfy the rank rule of §3.5 computed against the order `P` commits.
+7. **Cryptographic validity.** Every signature MUST verify over the bytes of §3.2 with the public key whose derived address (MXD-01) is the signer's `validator_id`, under that key's algorithm. One signature that does not verify invalidates the block.
+8. **Entries.** Every JOIN and EVICT entry MUST carry a valid signature of its author over its canonical bytes and an address derived from the public key it presents (§4.2 steps 1–3, including the v10 rule for JOIN). A verifier SHOULD check these signatures after rules 3–7, so that the expensive verifications are spent only on blocks from a proposer of the committed order.
+9. **Time.** `B.timestamp` MUST NOT be earlier than `P.timestamp`.
+10. **Admission.** On a network whose validator admission is restricted (§4.3), every JOIN entry of `B` MUST be for an address on the admission list at `H`, and every EVICT entry MUST have an evictor that belongs to the committed order of rule 4 and a target that is either the evictor itself or an address not on the admission list at `H`.
+
+What the rules deliberately leave out:
+
+- **No clock.** Nothing above compares a timestamp with the local time. The ±60 s window of §3.3 remains a condition for admitting a single gossiped signature, not for the validity of a block.
+- **No monotonic signature timestamps.** Two honest validators whose clocks differ by a second produce a chain whose timestamps decrease; only the skip windows of §3.5 constrain them.
+- **No quorum.** A block is valid with the proposer's signature alone, as before. Quorum keeps deciding between two blocks of the same height (MXD-CONS-02 §3).
+
+**v12 `block_hash` preimage.** For `version ≥ 12` the hashed header is
+
+```
+version(4) ‖ prev_block_hash(64) ‖ merkle_root(64) ‖ contracts_state_root(64) ‖
+validator_scores_root(64) ‖ next_proposer(32) ‖ proposer_id(32) ‖
+height(4, big-endian) ‖ membership_root(64) ‖
+timestamp(8) ‖ difficulty(4) ‖ nonce(8)
+```
+
+with
+
+```
+membership_root = SHA-512( "MXD-MEMB-V1\0" ‖ n_join(4) ‖ JOIN entries ‖ n_evict(4) ‖ EVICT entries )
+```
+
+Each JOIN entry is `node_address(32) ‖ timestamp(8) ‖ algo_id(1) ‖ pubkey_len(2) ‖ pubkey ‖ sig_len(2) ‖ signature`; each EVICT entry is `target(32) ‖ evictor(32) ‖ timestamp(8) ‖ algo_id(1) ‖ pubkey_len(2) ‖ pubkey ‖ sig_len(2) ‖ signature`; integers are big-endian and entries appear in block order. An empty set is hashed the same way (two zero counts). No field is added to the block: the root is computed, and the wire format is that of v11.
+
+**v12 `merkle_root`.** For `version ≥ 12` the transaction root is
+
+```
+leaf_i      = SHA-512( 0x00 ‖ transaction_i )
+node        = SHA-512( 0x01 ‖ left ‖ right )          (an odd node is paired with itself)
+merkle_root = SHA-512( "MXD-TXROOT-V1 " ‖ count(4, big-endian) ‖ top )
+```
+
+where `top` is the top of the tree, the only leaf when the block carries one transaction, and 64 zero bytes when it carries none. Up to v11 a transaction and an inner node were hashed alike and the number of transactions was not committed, so a list with two transactions folded into one 128-byte entry, or with its tail repeated, had the root, and therefore the block hash and the signatures, of the real one. Blocks produced up to v11 keep that construction; `contracts_state_root` is unchanged.
+
+Before v12 neither the height nor the JOIN/EVICT entries were covered by the hash, and the validators sign only the hash. A JOIN entry is signed by the joining identity and an EVICT entry by its evictor, so an entry could be attached to a block after its validators had signed it. Binding the entries makes the validator set a block changes part of what its validators sign.
+
+**Determinism.** Rules 1–10 are functions of the bytes of `B`, the bytes of `P`, the keys the chain records and, for rule 10, the admission list every node of the network carries. They do not read the local clock, the live validator table, the mempool or the node configuration: two nodes that hold `P` reach the same verdict on `B`.
+
+**Signer behaviour.** A validator signs a v12 block only if it is the block its own chain holds at that height, that is, one that passed these rules and the application rules of MXD-CONS-02 §4.4 on that node. A block kept only under its hash (a fork candidate that lost) is not signed.
+
 ## 4. Validator join / exit signatures
 
 When a node requests admission to (or voluntary departure from) the rapid table, it produces a signed request. The signed bytes are:
@@ -148,9 +204,33 @@ A node verifying an incoming JOIN or EXIT request MUST:
 1. Reconstruct the 52-byte `signed_bytes` from the on-the-wire `addr32`, `timestamp`, and the message type (JOIN → `op_type=0x00`, EXIT → `op_type=0x01`).
 2. Verify the signature with MXD-03's `verify_mxd(algo_id, pubkey, msg = signed_bytes, sig = request.signature)` where `pubkey` is the public key carried in the request body.
 3. Confirm `addr32 == SHA-512(algo_id ‖ pubkey)[0..31]` per MXD-01 §4. The request asserts an identity; the public key + algo_id presented MUST hash to that identity.
-4. Apply additional admission rules (stake, rate limit, etc.) per the validator-management policy. Those rules are out of scope for this spec, with one consensus-level exception: **from protocol v10, a JOIN is valid only if `algo_id = 0x02` (Dilithium5 / ML-DSA-87)**. A v10 block that embeds an Ed25519 JOIN entry MUST be rejected by every verifier before signature verification. The genesis block (height 0) is exempt. Existing members are not affected by v10; the rule governs admission only.
+4. Apply additional admission rules (stake, rate limit, etc.) per the validator-management policy. Those rules are out of scope for this spec, with one consensus-level exception: **from protocol v10, a JOIN is valid only if `algo_id = 0x02` (Dilithium5 / ML-DSA-87)**. A v10 block that embeds an Ed25519 JOIN entry MUST be rejected by every verifier before signature verification. The genesis block (height 0) is exempt. Existing members are not affected by v10; the rule governs admission only. From protocol v12, on a network with an admission list, §4.3 applies as well.
 
 From protocol v9, the committed `validator_scores` carried by each block (the canonical source of the proposer rotation and of the validation-chain signing order) drop every validator evicted on-chain, so evicted identities no longer occupy proposer or signing slots.
+
+### 4.3 Admission list (protocol v12, foundational phase)
+
+Up to v11 the only consensus-level conditions on a JOIN entry were the signature of the joining identity and, from v10, its algorithm. The stake threshold was checked by the proposer that included the entry and by no one else, it is a fraction of the total supply, and the balance behind it is not locked. From v12 a network MAY restrict validator admission to an **admission list**: a table carried by the release, per network, whose rows are `(addr32, from_height, until_height)`. An address is *listed at height `H`* when one of its rows has `from_height ≤ H < until_height`; a row may have no `until_height`.
+
+Where admission is restricted, from the v12 activation height of the network:
+
+1. A JOIN entry is valid only for an address listed at the height of the block that carries it.
+2. An EVICT entry is valid only if its evictor belongs to the committed order of the block's parent (§3.6 rule 4) and its target is the evictor itself or an address not listed at that height. A listed validator leaves the set only by signing its own EVICT.
+3. The balance of a validator is not part of either rule. A node MAY keep the stake threshold as a condition for relaying a request or for including an entry in a block it proposes.
+
+| Network | Admission |
+|---|---|
+| Mainnet | Restricted from the v12 activation height. The list names the validators of the foundational phase. |
+| Testnet | Not restricted. |
+| Devnet | Not restricted, unless its nodes are started with a list. |
+
+Adding a validator is a new row whose `from_height` is in the future; retiring one is setting the `until_height` of its row. Either change ships in a release that every validator runs before that height. Rows that already governed a block are not edited afterwards: they are what makes the JOIN entries of the stored chain valid. There is no in-consensus way to remove a listed validator that does not cooperate; the deterministic skip of §3.5 keeps the chain live without it, and a release retires its row.
+
+A node SHOULD NOT relay a JOIN or EVICT request that rule 1 or 2 would refuse in the next block, and a proposer MUST NOT include one: its block would be invalid.
+
+The rules constrain the entries a block may carry. They do not make the `validator_scores` a block commits a verified function of those entries; that is outside v12.
+
+The foundational phase ends with a later protocol version that replaces the list with another admission mechanism.
 
 ## 5. Genesis announce signatures
 
@@ -240,3 +320,4 @@ A future spec MAY introduce `"MXD-CONS-2\0"` to disambiguate further if the oper
 | 2026-10-09 | 1.2.1 | v9: evicted validators are dropped from the committed `validator_scores`, hence from the proposer rotation and the signing order (§4.2 note). Found during the mainnet PQ validator rotation. |
 | 2026-10-11 | 1.3.0 | v10: JOIN admission is Dilithium5-only from the activation height (§4.2 item 4). Mainnet validators are 100 % ML-DSA-87 since 2026-10-09. |
 | 2026-11-04 | 1.4.0 | v11: §3.5 signer admission with deterministic skip (rank × 10 s), replacing the exact-position rule that stalled blocks below quorum whenever a validator was offline; `block_hash` binds `proposer_id` (§2). Found during the November 2026 mainnet review. |
+| 2026-12-03 | 1.5.0 | v12: §3.6 block acceptance. A block is valid only if its version is the one its height requires, its proposer and every signer belong to the order its parent commits, the proposer signed position 0 and every signature verifies; the rules run on every ingest path and reject. `block_hash` binds `height` and `membership_root`. The committed order is read from the block's own parent. §4.3 admission list for the foundational phase (§3.6 rule 10): where a network carries one, a JOIN is valid only for a listed address and a listed validator leaves only by its own EVICT. Rule 2 requires every transaction entry to be a canonical transaction and none to repeat. The v12 `merkle_root` separates leaves from inner nodes and commits the number of transactions, so the root fixes the transaction list. |

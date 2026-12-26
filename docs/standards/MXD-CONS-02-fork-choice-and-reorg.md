@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | **Status** | Draft |
-| **Version** | 1.0.1 |
+| **Version** | 1.1.0 |
 | **Created** | 2026-05-09 |
-| **Updated** | 2026-05-12 |
+| **Updated** | 2026-12-03 |
 | **Author(s)** | MXD Project |
 | **Requires** | MXD-CONS-01, MXD-04 |
 
@@ -119,6 +119,52 @@ If any phase fails partway, the node is in an inconsistent state and **must abor
 
 The reorg path is folded into `mxd_store_block` in `src/mxd_blockchain_db.c`. The pre-v7.1 unconditional-apply path is preserved as `store_block_unconditional` and called only when no fork is detected. The block-delta read/write helpers live in `src/blockchain/mxd_block_delta.c`.
 
+### 4.4 Block application (protocol v12)
+
+For a block `B` at or above the v12 activation height that satisfies MXD-CONS-01 §3.6, with parent `P`:
+
+1. A **view** of the state left by `P` is opened. A view is a working copy: reads look at what the view has changed and then at the database; writes stay in the view.
+2. The transactions of `B` are validated **in block order** against the view. Each valid transaction leaves its effects in the view before the next one is validated. The first invalid transaction makes `B` invalid.
+3. If every transaction is valid, the state changes, the block record (height key and hash key), the block's undo record (§6.3) and the block count are written in **one batch**. If `B` is invalid, nothing is written.
+
+A transaction entry of a v12 block is valid only if:
+
+| # | Rule |
+|---|---|
+| T1 | The entry is not empty, parses completely, and serializes back to exactly the bytes it came in (no trailing bytes, no alternative encodings). An entry that does not parse invalidates the block; it is not skipped. |
+| T2 | It is a v2 transfer, or a v3 transaction of type `BRIDGE_MINT`, `ADMIN_AUTHORIZE_BRIDGE`, `ADMIN_REVOKE_BRIDGE` or `ADMIN_UPDATE_ORACLE_SET`. `BRIDGE_BURN` and any other type or version invalidate the block. |
+| T3 | A v2 transfer has at least one input. After genesis the only creation of coins is `BRIDGE_MINT` (MXD-API-01 §6.2). |
+| T4 | Its `tx_hash` field equals the identifier recomputed from its content (MXD-04 §7 for v2). Outputs are stored under the recomputed identifier. |
+| T5 | A v2 transfer passes the validation of MXD-04 §11 evaluated against the view: at most 256 inputs and 256 outputs, the `chain_id` of the network, a non-zero timestamp, no input repeated, every input an existing **unspent** output of the view owned by the address its public key derives to, every input signature valid, every output amount positive, and `Σ outputs + tip ≤ Σ inputs` with every sum checked for overflow. This is the same function HTTP and P2P admission and the proposer use. An input that does not exist or is spent invalidates the block, in whatever position it sits. |
+| T6 | No output is created over an existing unspent output of the view. |
+
+**Supply.** `total_supply` is not part of the block hash; every node computes it. For a v12 block it is the parent's value, minus `Σ inputs − Σ outputs` of each transfer (the tip and any unassigned remainder), plus the amount of each mint, with checked arithmetic.
+
+**Consequences.** There is no partially applied block: a failure leaves the database byte for byte as it was. A bridge mark (`bridge_tx:`) exists only if the block that wrote it is part of the chain. Because transactions are validated in order against the view, a transaction may spend an output created earlier in the same block and never one created later.
+
+**Proposer.** Before it closes its block, the proposer validates each entry the same way against a scratch view and drops the ones that do not validate; it then passes its own block through this procedure before broadcasting it. An honest block is, by construction, one that every node accepts.
+
+### 4.5 Reorganization of v12 blocks
+
+A v12 block that does not extend the tip is the end of a **branch**: the sequence of blocks from it back to the first block that is part of the local chain (the common ancestor `A`), through blocks stored under their hash. Every block of the branch MUST satisfy MXD-CONS-01 §3.6 against its own parent.
+
+The branch replaces the local blocks above `A` only if all of the following hold:
+
+1. **Fork choice** (§3), taken at the first blocks of the two branches. They share `A` as parent and therefore the committed order: a first block with quorum beats one without; then the one with more signatures; then the **longer branch**; then the lower hash. The quorum is `⌈2n/3⌉` over the order `A` commits; nothing a candidate declares about its own validator set is used. For two sibling blocks this is exactly §3.
+2. **Depth.** At most `MXD_MAX_REORG_DEPTH` local blocks are replaced, unless the candidate carries a quorum of the order its own parent commits (§7).
+3. **Floor.** The blocks to replace are v12 blocks above the last checkpoint (§7.1).
+4. **Validation.** In one view, the local blocks above `A` are undone, tip first, with their undo records (§6.3); then the blocks of the branch are applied, oldest first, each with the procedure of §4.4 on the state the previous one left. If every block is valid, everything is committed in one batch: state, height index, undo records, block count. **If one block of the branch is invalid, nothing changes**, and the candidate is recorded as invalid so it is not evaluated again.
+
+A block that does not replace the local chain is kept under its hash. Transfers of the replaced blocks return to the mempool, and their bridge mints to the pending queue, unless the new chain already contains them.
+
+The pre-v12 reorganization (§4.2, byte-extracted deltas of §6) is not used for v12 blocks and refuses to run once the tip is a v12 block.
+
+**Same hash, same block.** For a node, a block is its hash together with the transactions it validated under that hash (MXD-CONS-01 §3.6 rule 2 is what makes the two go together). A copy of the block of the chain that arrives with more signatures contributes its validation chain only: the stored transactions are never replaced by received ones, and a copy whose transactions differ from the stored ones is refused. The same holds for a block kept under its hash outside the chain. A candidate whose branch broke a rule is remembered under the hash of the block and a digest of its transactions, not under the hash alone.
+
+**Not evaluated is not invalid.** A block a node cannot judge (a read error, no memory, a validator of the committed order whose key the node does not hold) is neither accepted nor remembered as invalid. The node reports it as not evaluated and judges it again when it is offered again.
+
+**Queues follow the chain.** What a stored block carried leaves the mempool and the pending queue of mints and admin transactions of the node that stores it. What a block that did not enter the chain carried (a block a reorganization demoted, a proposer's own block that was not stored) returns to them, each entry through the admission its kind gets, and only if the current state still accepts it. A proposal a node abandons before closing it, because nothing valid was left, does not use up its turn at that height.
+
 ## 5. Transaction categories on rollback
 
 A block being rolled back may contain transactions in five categories. Each is handled differently.
@@ -181,6 +227,17 @@ Delta records are read on rollback only. They MAY be garbage-collected once the 
 - Key construction: `mxd_block_delta_make_key` in same file (exposed via `include/mxd_block_delta.h` as `MXD_BLOCK_DELTA_KEY_LEN = 70`).
 - Atomic write: `mxd_store_block` in `src/mxd_blockchain_db.c` adds the delta to its WriteBatch alongside the block-key Puts.
 
+### 6.3 Undo records (protocol v12)
+
+The delta of §6 is extracted from the bytes of a block: it lists every input as spent and every output as created, whether or not the transaction was applied. For v12 blocks it is replaced by an **undo record**: the before-image of every state key the block wrote while it was applied (§4.4), in the order the keys were first written.
+
+```
+key   = "undo:" ‖ block_hash(64)
+value = count(u32) ‖ count × { key_len(u16) ‖ key ‖ had_prev(u8) ‖ prev_len(u32) ‖ prev }
+```
+
+Integers are big-endian. `had_prev = 0` means the key did not exist before the block. Undoing a block restores the entries in reverse order: `had_prev = 1` puts the previous value back, `had_prev = 0` deletes the key. The record covers every kind of state a block changes: outputs and their owner index, bridge marks (`bridge_tx:`), authorized contracts (`bridge_auth:`), the oracle set (`admin:oracle_set`), admin nonces (`admin_nonce:`) and the daily bridge counters (`bridge_day:`). It is written in the same batch as the block and removed in the same batch that undoes it.
+
 ## 7. Reorg depth limit
 
 `MXD_MAX_REORG_DEPTH = 10`.
@@ -193,6 +250,20 @@ The 10-block limit is a defense against:
 - **Unbounded resource use** during rollback (each demoted block adds work).
 
 Operators experiencing chronic deep-reorg refusals should investigate the partition (likely an extended network split) rather than increase the limit.
+
+### 7.1 Checkpoints and the reorganization floor
+
+A node binary carries, per network, a table of checkpoints `(height, block_hash)`.
+
+- A block at a checkpointed height is accepted only with the checkpointed hash, on every ingest path and for every protocol version. Since each block hash covers its parent's, one checkpoint pins every header below it, and with it the transactions and the validator scores each header commits to (see below); a node that syncs from genesis only accepts the history that leads to it.
+- The last checkpoint is the **reorganization floor**: no candidate replaces a block at or below it, whatever signatures it carries.
+- A node whose database holds another block at a checkpointed height does not start.
+
+Blocks below the v12 activation height keep the rules they were produced under and are not re-validated, with one addition: on mainnet and on devnets a node stores such a block only if its hash is the hash of its header and its three roots are those of its content, on every ingest path. Testnet keeps the previous behaviour until its stored history has been checked against that rule. Blocks that never reached quorum before v11 could skip an offline signer are not required to reach it. The signatures a node stores for a block are not part of the block hash and are not pinned by a checkpoint: they may still grow, and they may differ from node to node. A checkpoint at the last pre-v12 tip is what makes that history final. Checkpoints are a rule about which chain a node follows; they do not change which new blocks are valid.
+
+From v12, a quorum-certified candidate beyond the depth limit is followed by the validated reorganization of §4.5 (the local blocks are undone and the branch applied in one batch); the pre-v12 behaviour of truncating to the common ancestor and resyncing applies to pre-v12 blocks only.
+
+A node that was upgraded to a v12 binary after the activation height may hold pre-v12 blocks at v12 heights, which the network rejected. At start-up they are removed with the pre-v12 mechanism, back to the last block the node shares with the network, and the node resynchronizes from there.
 
 ## 8. Validator double-signing
 
@@ -236,3 +307,4 @@ Soak telemetry is archived in the project's operational records (`v7_soak_archiv
 
 - **v1.0.0 (2026-05-09)** — Initial draft. Hierarchical fork-choice rule (quorum → sig count → hash); 10-block reorg depth limit; UTXO delta storage; transaction-category rollback semantics; no slashing for v7.x.
 - **v1.0.1 (2026-05-12)** — §6 UTXO delta storage format corrected (F8-12 from `AUDIT_2026-05-09_v8_pre_mainnet_delta.md`). v1.0.0 described a generic `u16 key_len + key string` encoding that was unimplementable as written and did not match the deployed serialization. v1.0.1 documents the actual structured layout (`u8[64] prev_tx_hash + u32 output_index` per spent; `u8[64] tx_hash + u32 output_index + u8[32] owner_addr + u64 amount` per created). §6.1 split out and clarifies that delta-write is now genuinely atomic with the block via a single `rocksdb_writebatch` (F8-1, fixed in `mxd_store_block`).
+- **v1.1.0 (2026-12-03)** — Protocol v12. §4.5 notes: a block is its hash and its transactions; not evaluated is not invalid; queues follow the chain. §4.4 block application: transactions validated in order against a view of the state left by the parent, block and state changes written in one batch. §4.5 reorganization of v12 blocks: fork choice at the first blocks of the two branches (branch length before the hash tie-break), validation of the whole branch, all or nothing. §6.3 undo records (before-images of what a block really changed) replace byte-extracted deltas for v12 blocks. §7.1 checkpoints, reorganization floor and start-up checks; on mainnet and devnets a pre-v12 block is stored only if its hash and roots are those of its content.

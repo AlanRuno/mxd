@@ -17,6 +17,7 @@
 #include "../../include/mxd_validator_management.h"
 #include "../../include/mxd_block_proposer.h"
 #include "../../include/mxd_protocol_version.h"
+#include "../../include/mxd_block_accept.h"
 #include "../metrics/mxd_prometheus.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -577,20 +578,28 @@ int mxd_compute_signing_order(const mxd_rapid_table_t *table,
 static int canonical_non_proposer_order(const mxd_rapid_table_t *table,
                                         const uint8_t proposer_id[32],
                                         uint64_t block_height,
+                                        const mxd_block_t *parent,
                                         uint8_t *order_buf,
                                         const uint8_t *out[MXD_MAX_PROPOSER_ORDER]) {
     uint32_t order_count = 0;
     uint32_t count = 0;
-    if (block_height > 0 &&
-        mxd_compute_proposer_order((uint32_t)block_height, order_buf,
-                                   MXD_MAX_PROPOSER_ORDER, &order_count) == 0 &&
-        order_count > 0) {
+    // The committed order comes from the named parent when the caller has it
+    // (v12 block verification), otherwise from the block indexed at height-1.
+    int have_order = 0;
+    if (block_height > 0) {
+        have_order = parent
+            ? (mxd_compute_proposer_order_from_parent(parent, order_buf,
+                                                      MXD_MAX_PROPOSER_ORDER, &order_count) == 0)
+            : (mxd_compute_proposer_order((uint32_t)block_height, order_buf,
+                                          MXD_MAX_PROPOSER_ORDER, &order_count) == 0);
+    }
+    if (have_order && order_count > 0) {
         for (uint32_t i = 0; i < order_count && count < MXD_MAX_PROPOSER_ORDER; i++) {
             const uint8_t *a = order_buf + (size_t)i * 32;
             if (memcmp(a, proposer_id, 32) == 0) continue;
             out[count++] = a;
         }
-    } else if (block_height == 0 && table) {
+    } else if (block_height == 0 && table && !parent) {
         for (size_t i = 0; i < table->count && count < MXD_MAX_PROPOSER_ORDER; i++) {
             if (!table->nodes[i]) continue;
             if (memcmp(table->nodes[i]->node_address, proposer_id, 32) == 0) continue;
@@ -613,6 +622,11 @@ static int canonical_non_proposer_order(const mxd_rapid_table_t *table,
 }
 
 int mxd_signing_rank(const mxd_block_t *block, const uint8_t validator_id[32]) {
+    return mxd_signing_rank_from_parent(block, validator_id, NULL);
+}
+
+int mxd_signing_rank_from_parent(const mxd_block_t *block, const uint8_t validator_id[32],
+                                 const mxd_block_t *parent) {
     if (!block || !validator_id) return -1;
     if (memcmp(validator_id, block->proposer_id, 32) == 0) return -1;
     for (uint32_t i = 0; i < block->validation_count; i++) {
@@ -622,7 +636,7 @@ int mxd_signing_rank(const mxd_block_t *block, const uint8_t validator_id[32]) {
     uint8_t order_buf[MXD_MAX_PROPOSER_ORDER * 32];
     const uint8_t *order[MXD_MAX_PROPOSER_ORDER];
     int count = canonical_non_proposer_order(mxd_get_rapid_table(), block->proposer_id,
-                                             block->height, order_buf, order);
+                                             block->height, parent, order_buf, order);
     if (count < 0) return -2;
 
     // Replay positions 1..K-1 over the canonical order: each signer is removed and
@@ -703,7 +717,7 @@ int mxd_get_my_signing_position(const mxd_rapid_table_t *table,
     // and self-corrects — a far safer failure mode than a silent fork.
     uint8_t order_buf[MXD_MAX_PROPOSER_ORDER * 32];
     const uint8_t *non_proposers[MXD_MAX_PROPOSER_ORDER];
-    int count = canonical_non_proposer_order(table, proposer_id, block_height, order_buf, non_proposers);
+    int count = canonical_non_proposer_order(table, proposer_id, block_height, NULL, order_buf, non_proposers);
     if (count < 0) return -1;
 
     for (int pos = 0; pos < count; pos++) {
@@ -924,16 +938,24 @@ int mxd_add_validator_signature_to_block(mxd_block_t *block, const uint8_t valid
     uint64_t ts_be = mxd_htonll(timestamp);
     memcpy(msg + mo, &ts_be, 8); mo += 8;
 
-    // Get validator's public key
-    uint8_t pubbuf[4096];
-    size_t publen = 0;
-    if (mxd_get_validator_public_key(validator_id, pubbuf, sizeof(pubbuf), &publen) != 0) {
+    // Get validator's public key. The registered key decides the algorithm:
+    // the signature is verified with the algorithm that key was registered
+    // under, and one that declares a different algorithm is not a signature
+    // of this validator, whatever bytes it carries.
+    uint8_t pubbuf[4096] = {0};
+    uint8_t registered_algo = 0;
+    if (mxd_get_validator_verification_key(validator_id, pubbuf, sizeof(pubbuf), &registered_algo) != 0) {
         MXD_LOG_ERROR("rsc", "Failed to get validator public key for signature verification");
+        goto fail;
+    }
+    if (algo_id != registered_algo) {
+        MXD_LOG_WARN("rsc", "Signature at position %u declares algorithm %u but the validator's registered key is %s",
+                     chain_position, algo_id, mxd_sig_alg_name(registered_algo));
         goto fail;
     }
 
     // Verify signature
-    if (mxd_sig_verify(algo_id, signature, signature_length, msg, sizeof(msg), pubbuf) != 0) {
+    if (mxd_sig_verify(registered_algo, signature, signature_length, msg, sizeof(msg), pubbuf) != 0) {
         MXD_LOG_ERROR("rsc", "Chain signature verification failed for validator at position %u", chain_position);
         goto fail;
     }
@@ -1598,6 +1620,34 @@ int mxd_get_validator_algo_id(const uint8_t *validator_id, uint8_t *out_algo_id)
     
     pthread_mutex_unlock(&mxd_pubkey_registry_mutex);
     return -1;
+}
+
+int mxd_get_validator_verification_key(const uint8_t validator_id[32], uint8_t *out_key,
+                                       size_t out_capacity, uint8_t *out_algo_id) {
+    if (!validator_id || !out_key || !out_algo_id) return -1;
+
+    int rc = -1;
+    pthread_mutex_lock(&mxd_pubkey_registry_mutex);
+
+    for (size_t i = 0; i < mxd_pubkey_registry_count; i++) {
+        if (memcmp(mxd_pubkey_registry[i].id, validator_id, 32) == 0) {   // v6: addr32
+            // Key and algorithm are read together, and the key is usable only
+            // when it has exactly the length its algorithm requires: a
+            // verifier must never be handed a key shorter than it will read.
+            uint8_t algo = mxd_pubkey_registry[i].algo_id;
+            size_t len = mxd_pubkey_registry[i].len;
+            size_t required = mxd_sig_pubkey_len(algo);
+            if (required != 0 && len == required && len <= out_capacity) {
+                memcpy(out_key, mxd_pubkey_registry[i].pub, len);
+                *out_algo_id = algo;
+                rc = 0;
+            }
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&mxd_pubkey_registry_mutex);
+    return rc;
 }
 
 int mxd_should_add_to_rapid_table(const mxd_node_stake_t *node, mxd_amount_t total_supply, int is_genesis) {
@@ -2670,6 +2720,11 @@ int mxd_handle_genesis_sync(const uint8_t *node_address, size_t member_count,
         return -1;
     }
     
+    // Genesis coordination is over once the chain has a genesis block.
+    if (mxd_genesis_block_stored()) {
+        return 0;
+    }
+
     pthread_mutex_lock(&genesis_mutex);
     
     // Check if we already have a sync from this node (v6: addr32)
@@ -2891,6 +2946,14 @@ int mxd_handle_genesis_announce(uint8_t algo_id, const uint8_t *node_address, co
         MXD_LOG_WARN("rsc", "Genesis announce validation failed: initialized=%d, node_address=%p, public_key=%p, signature=%p",
                     genesis_coordination_initialized, (void*)node_address, (void*)public_key, (void*)signature);
         return -1;
+    }
+
+    // Members can only be announced while there is no genesis block. On a
+    // running chain the validator set changes through JOIN/EVICT entries in
+    // blocks, never through this message, so nothing is registered here.
+    if (mxd_genesis_block_stored()) {
+        MXD_LOG_DEBUG("rsc", "Ignoring genesis announce: chain already has a genesis block");
+        return 0;
     }
     
     size_t expected_pubkey_len = mxd_sig_pubkey_len(algo_id);
@@ -3150,6 +3213,14 @@ int mxd_handle_genesis_sign_request(const uint8_t *target_address, const uint8_t
         return -1;
     }
     
+    // The node key signs a genesis membership digest only while there is no
+    // genesis block. Once the chain exists the request is void and the key
+    // must not sign anything a peer supplies through this path.
+    if (mxd_genesis_block_stored()) {
+        MXD_LOG_DEBUG("rsc", "Ignoring genesis sign request: chain already has a genesis block");
+        return 0;
+    }
+
     // Log target address vs local address for debugging (v6: addr32, 64 hex chars)
     char target_hex[65] = {0}, local_hex[65] = {0};
     for (int i = 0; i < 32; i++) {
@@ -3219,11 +3290,17 @@ int mxd_handle_genesis_sign_request(const uint8_t *target_address, const uint8_t
         MXD_LOG_ERROR("rsc", "Failed to sign membership digest");
         return -1;
     }
+    // The response buffer below is sized for the largest supported signature
+    // (ML-DSA-87); never copy more than that.
+    if (signature_len == 0 || signature_len > MXD_SIGNATURE_MAX) {
+        MXD_LOG_ERROR("rsc", "Unexpected genesis signature length %zu", signature_len);
+        return -1;
+    }
     
     already_signed_genesis = 1;
     
     // Response format (v6): signer_address (32) + proposer_id (32) + membership_digest (64) + sig_len (2) + signature
-    uint8_t response[32 + 32 + 64 + 2 + 4096];
+    uint8_t response[32 + 32 + 64 + 2 + MXD_SIGNATURE_MAX];
     size_t offset = 0;
     memcpy(response + offset, local_genesis_address, 32);
     offset += 32;
@@ -3251,6 +3328,11 @@ int mxd_handle_genesis_sign_response(const uint8_t *signer_address, const uint8_
                                       const uint8_t *signature, uint16_t signature_length) {
     if (!genesis_coordination_initialized) {
         return -1;
+    }
+
+    // Genesis coordination is over once the chain has a genesis block.
+    if (mxd_genesis_block_stored()) {
+        return 0;
     }
     
     if (!genesis_sign_request_sent) {
@@ -3752,6 +3834,8 @@ int mxd_try_create_genesis_block(mxd_rapid_table_t *table, const uint8_t *node_a
 extern size_t mxd_get_mempool_size(void);
 extern int mxd_get_priority_transactions(void *txs, size_t *tx_count, int min_priority);
 extern int mxd_remove_from_mempool(const uint8_t tx_hash[64]);
+extern size_t mxd_mempool_drop_invalid(size_t max_checked);
+extern size_t mxd_mempool_maintain(void);
 
 // Static state for consensus tick
 static int consensus_initialized = 0;
@@ -3760,6 +3844,23 @@ static uint8_t consensus_local_pubkey[MXD_PUBKEY_MAX_LEN] = {0};
 static uint8_t consensus_local_privkey[MXD_PRIVKEY_MAX_LEN] = {0};
 static uint8_t consensus_algo_id = 0;
 static uint32_t last_proposed_height = 0;
+// A block of this node that was not stored (and so never left it) may be
+// proposed again at the same height a bounded number of times: enough for a
+// transient failure, not a loop for a block the node keeps getting wrong.
+#define MXD_OWN_BLOCK_RETRIES 3
+static uint32_t own_block_retry_height = 0;
+static uint32_t own_block_retry_count = 0;
+// When the retries are used up the node stops proposing at that height, but
+// not for good: after this long it may try again, in case what made its block
+// fail is gone or new work arrived that only this node holds.
+static uint64_t own_block_rearm_ms = 60000;
+static uint64_t own_block_retry_since_ms = 0;
+
+/* Test hook: the delay after which a node that used up its retries at a
+ * height may propose there again. */
+void mxd_test_set_own_block_rearm_ms(uint64_t ms) {
+    own_block_rearm_ms = ms;
+}
 
 // Active validation tracking for skip timeout
 static mxd_validation_context_t g_proposer_val_context;
@@ -3957,6 +4058,17 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
         return -1;
     }
 
+    // Mempool housekeeping rides on the tick (rate-limited inside): entries
+    // past their maximum age are dropped, so a transaction that will never be
+    // included does not stay in memory, or count as pending work, for the
+    // life of the process.
+    {
+        size_t expired = mxd_mempool_maintain();
+        if (expired > 0) {
+            MXD_LOG_INFO("rsc", "Expired %zu mempool transaction(s) past the maximum age", expired);
+        }
+    }
+
     // Cannot do consensus with no validators
     if (table->count == 0) {
         return 0;
@@ -4036,6 +4148,20 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
     // Timeout tracking: if we're not proposing and no block is being built,
     // track how long we've been waiting for the current height's proposer.
     // After MXD_PROPOSER_TIMEOUT_MS (30s), allow fallback proposers.
+    //
+    // The clock measures how long a proposal has been DUE, so it runs only
+    // while this node has something to propose. On a dormant chain it used to
+    // keep cycling through the fallbacks; when a transaction finally arrived,
+    // the primary and whichever fallback happened to be active both proposed.
+    // While idle the clock is held at zero, so every node starts counting when
+    // the work appears and only the primary may propose during the first slot.
+    if (!current_block && own_block_retry_height == next_height && last_proposed_height == next_height &&
+        own_block_retry_count >= MXD_OWN_BLOCK_RETRIES &&
+        mxd_now_ms() - own_block_retry_since_ms > own_block_rearm_ms) {
+        own_block_retry_count = 0;
+        last_proposed_height = next_height - 1;
+    }
+
     if (!current_block && next_height > last_proposed_height) {
         uint32_t timeout_height = mxd_get_timeout_height();
         if (timeout_height != next_height) {
@@ -4043,12 +4169,23 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
             uint32_t pidx = next_height % table->count;
             const uint8_t *expected = (table->nodes[pidx]) ? table->nodes[pidx]->node_address : local_address;
             mxd_start_height_timeout(next_height, expected);
+        } else if (mxd_get_mempool_size() + mxd_pending_bridge_count() == 0) {
+            mxd_hold_height_timeout();
         } else if (mxd_check_timeout_expired()) {
-            // Always increment — increment handles wrap-back to 0 internally
-            // when it exceeds MXD_MAX_FALLBACK_RETRIES, ensuring liveness.
-            uint32_t new_retry = mxd_increment_retry_count();
-            MXD_LOG_WARN("rsc", "Proposer timeout expired for height %u, activating fallback #%u",
-                         next_height, new_retry);
+            // A slot ran out with entries pending. Entries that can no longer
+            // be included are not work: drop them before the turn passes on.
+            if (mxd_get_mempool_size() > 0) {
+                mxd_mempool_drop_invalid(100);
+            }
+            if (mxd_get_mempool_size() + mxd_pending_bridge_count() == 0) {
+                mxd_hold_height_timeout();
+            } else {
+                // Always increment — increment handles wrap-back to 0 internally
+                // when it exceeds MXD_MAX_FALLBACK_RETRIES, ensuring liveness.
+                uint32_t new_retry = mxd_increment_retry_count();
+                MXD_LOG_WARN("rsc", "Proposer timeout expired for height %u, activating fallback #%u",
+                             next_height, new_retry);
+            }
         }
     }
 
@@ -4107,6 +4244,15 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
         // Only propose blocks when there are transactions to include.
         // This keeps the chain dormant when there's no activity, saving storage
         // and making block height meaningful (every block has real transactions).
+        // Mempool entries that no longer validate (their inputs were spent by a
+        // block applied since admission) are dropped first, so a stale entry
+        // neither wakes the chain nor reaches the proposal.
+        if (mxd_get_mempool_size() > 0) {
+            size_t dropped = mxd_mempool_drop_invalid(100);
+            if (dropped > 0) {
+                MXD_LOG_INFO("rsc", "Dropped %zu mempool transaction(s) that are no longer valid", dropped);
+            }
+        }
         size_t pending_txs_count = mxd_get_mempool_size() + mxd_pending_bridge_count();
         if (pending_txs_count == 0) {
             return 0;  // Nothing to do — wait for transactions
@@ -4128,10 +4274,17 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
         }
 
         last_proposed_height = next_height;
+        uint64_t parent_timestamp = latest_block.timestamp;
         mxd_free_block(&latest_block);
 
         MXD_LOG_INFO("rsc", "Started block proposal for height %u", next_height);
         current_block = (mxd_block_t *)mxd_get_current_block();
+        // v12: a block's timestamp is never earlier than its parent's. A
+        // proposer whose clock is behind the previous proposer's takes the
+        // parent's timestamp instead of producing a block every node rejects.
+        if (current_block && mxd_v12_applies(next_height) && current_block->timestamp < parent_timestamp) {
+            current_block->timestamp = parent_timestamp;
+        }
     }
     
     // If we have an active proposal, try to add transactions from mempool
@@ -4146,10 +4299,25 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
                 if (mxd_get_priority_transactions(pending_txs, &tx_count, 0) == 0 && tx_count > 0) {
                     MXD_LOG_INFO("rsc", "Adding %zu transactions from mempool to block", tx_count);
                     for (size_t i = 0; i < tx_count; i++) {
-                        if (mxd_add_transaction_to_block(&pending_txs[i]) == 0) {
+                        // Each candidate is re-checked against the current state
+                        // and against what the block already spends; tx_hash is
+                        // canonical on return when the transaction was examined.
+                        int included = mxd_include_transaction_in_block(&pending_txs[i]);
+                        if (included == MXD_INCLUDE_OK) {
                             // Remove from mempool after successful inclusion
                             mxd_remove_from_mempool(pending_txs[i].tx_hash);
                             MXD_LOG_DEBUG("rsc", "Added transaction %zu to block", i);
+                        } else if (included == MXD_INCLUDE_INVALID || included == MXD_INCLUDE_CONFLICT) {
+                            // Not includable now and not later either: drop it so
+                            // it does not come back on every tick.
+                            uint8_t canonical_hash[64];
+                            if (mxd_calculate_tx_hash(&pending_txs[i], canonical_hash) == 0) {
+                                mxd_remove_from_mempool(canonical_hash);
+                            }
+                            MXD_LOG_WARN("rsc", "Mempool transaction %zu left out of the block and dropped: %s", i,
+                                         included == MXD_INCLUDE_INVALID
+                                             ? "it no longer validates"
+                                             : "an input is already spent by a transaction in this block");
                         } else {
                             MXD_LOG_WARN("rsc", "Failed to add transaction %zu to block", i);
                         }
@@ -4347,6 +4515,65 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
             }
         }
 
+        // Declared before the first jump to block_finalize_cleanup, which
+        // reads them.
+        int finalize_ok = 0;
+        int abandoned_empty = 0;
+
+        // A block from v4 on commits the validator scores its children are
+        // judged against. Without them nothing valid can follow it, so it is
+        // not proposed.
+        if (current_block->version >= 4 &&
+            (!current_block->validator_scores || current_block->validator_scores_count == 0)) {
+            MXD_LOG_ERROR("rsc", "Block %u has no validator scores to commit; abandoning the proposal",
+                          current_block->height);
+            goto block_finalize_cleanup;
+        }
+
+        // A height another block took while this proposal was open is not
+        // contested: the proposal is dropped and what it held goes back.
+        if (mxd_v12_applies(current_block->height)) {
+            uint32_t chain_count = 0;
+            int taken = (mxd_get_blockchain_height(&chain_count) == 0 && chain_count > current_block->height);
+            if (!taken && chain_count == current_block->height && chain_count > 0) {
+                // Same height, another tip: the block this proposal builds on
+                // was replaced.
+                mxd_block_t now_tip;
+                memset(&now_tip, 0, sizeof(now_tip));
+                if (mxd_retrieve_block_by_height(chain_count - 1, &now_tip) == 0) {
+                    taken = (memcmp(now_tip.block_hash, current_block->prev_block_hash, 64) != 0);
+                    mxd_free_block(&now_tip);
+                }
+            }
+            if (taken) {
+                MXD_LOG_WARN("rsc", "Height %u was taken, or its parent replaced, while this proposal was open; abandoning it",
+                             current_block->height);
+                goto block_finalize_cleanup;
+            }
+        }
+
+        // v12: whatever would make the block invalid is taken out before it
+        // is frozen (a queued mint that another block already minted, a
+        // transfer whose input was spent meanwhile, a JOIN or EVICT entry the
+        // admission list refuses), so one stale entry does not cost the whole
+        // proposal. If nothing is left, there is no block
+        // to propose.
+        if (mxd_v12_applies(current_block->height)) {
+            int pruned = mxd_v12_prune_block(current_block);
+            if (pruned > 0) {
+                MXD_LOG_WARN("rsc", "Dropped %d transaction(s) or validator entries that are not valid in block %u before closing it",
+                             pruned, current_block->height);
+                if (current_block->transaction_count == 0 &&
+                    current_block->rapid_membership_count == 0 &&
+                    current_block->rapid_eviction_count == 0) {
+                    MXD_LOG_WARN("rsc", "Nothing valid is left for block %u; abandoning the proposal",
+                                 current_block->height);
+                    abandoned_empty = 1;
+                    goto block_finalize_cleanup;
+                }
+            }
+        }
+
         if (mxd_close_block() != 0) {
             MXD_LOG_ERROR("rsc", "Failed to close block");
             goto block_finalize_cleanup;
@@ -4355,7 +4582,6 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
         // After close_block, the transaction set is frozen and cannot be reopened.
         // If any subsequent step fails, we MUST still stop the proposal to avoid
         // a permanent stall where current_block stays non-NULL forever.
-        int finalize_ok = 0;
 
         // v5+: compute next_proposer from prev_block_hash (the PREVIOUS block, not this one)
         // next_proposer = who should propose block at (current_height + 1)
@@ -4414,11 +4640,33 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
             }
         }
 
+        // v12: the proposer's own block goes through the same door as every
+        // other block. It is validated against a view of the state and
+        // committed in one batch; if it does not pass, it is neither stored
+        // nor broadcast, exactly what every peer would do with it.
+        if (mxd_v12_applies(current_block->height)) {
+            uint64_t supply = 0;
+            int acc = mxd_accept_block(current_block, &supply);
+            if (acc != MXD_ACCEPT_STORED) {
+                MXD_LOG_ERROR("rsc", "Own block at height %u was not accepted (outcome %d); discarding it (not stored, not broadcast)",
+                              current_block->height, acc);
+                goto block_finalize_cleanup;
+            }
+            current_block->total_supply = supply;
+        } else {
         // Compute total_supply before storing so it's correct from the start.
         // total_supply is NOT part of the block hash, so setting it here is safe.
         {
             int64_t supply_delta = 0;
-            mxd_apply_block_transactions(current_block, &supply_delta);
+            int apply_rc = mxd_apply_block_transactions(current_block, &supply_delta);
+            if (apply_rc != 0) {
+                // Every peer applies the block the same way and would reject
+                // it. Storing and broadcasting it would only leave this node on
+                // a tip nobody else has, so the proposal ends here.
+                MXD_LOG_ERROR("rsc", "Own block at height %u does not apply to the local state (rc=%d); discarding it (not stored, not broadcast)",
+                              current_block->height, apply_rc);
+                goto block_finalize_cleanup;
+            }
             if (current_block->height > 0) {
                 mxd_block_t prev;
                 memset(&prev, 0, sizeof(prev));
@@ -4441,6 +4689,7 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
         if (current_block->total_supply > 0) {
             mxd_propagate_supply_forward(current_block->height, current_block->total_supply);
         }
+        }   // pre-v12 path
 
         MXD_LOG_INFO("rsc", "Block at height %u closed, signed, and stored with %u transactions (supply=%llu)",
                      current_block->height, current_block->transaction_count,
@@ -4528,6 +4777,35 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
         g_active_val_block = NULL;
         g_active_val_table = NULL;
         pthread_mutex_unlock(&g_active_val_mutex);
+
+        // v12: a proposal that did not become a block was not stored and so
+        // never left this node. What it took from the mempool and from the
+        // queue of mints goes back through the validated admission, and the
+        // height is not used up: a proposal abandoned because nothing valid
+        // was left can be made again as soon as there is work, and a block
+        // that was not accepted is retried a bounded number of times.
+        if (!finalize_ok && current_block) {
+            uint32_t h = current_block->height;
+            mxd_v12_requeue_block(current_block);
+            if (mxd_v12_applies(h) && last_proposed_height == h) {
+                if (abandoned_empty) {
+                    last_proposed_height = h - 1;
+                } else {
+                    if (own_block_retry_height != h) {
+                        own_block_retry_height = h;
+                        own_block_retry_count = 0;
+                    }
+                    own_block_retry_since_ms = mxd_now_ms();
+                    if (own_block_retry_count < MXD_OWN_BLOCK_RETRIES) {
+                        own_block_retry_count++;
+                        last_proposed_height = h - 1;
+                    } else {
+                        MXD_LOG_ERROR("rsc", "Own block at height %u failed %u times; this node stops proposing at that height and tries again in %llu s",
+                                      h, own_block_retry_count + 1, (unsigned long long)(own_block_rearm_ms / 1000));
+                    }
+                }
+            }
+        }
 
         // Always stop the proposal after close_block to prevent permanent stall.
         // This frees current_block and its rapid_membership/rapid_eviction

@@ -19,8 +19,17 @@ extern "C" {
 
 int mxd_get_validator_public_key(const uint8_t validator_id[32], uint8_t *out_key, size_t out_capacity, size_t *out_len);
 int mxd_get_validator_algo_id(const uint8_t validator_id[32], uint8_t *out_algo_id);
+// Registered key of a validator for verifying its signatures, together with
+// the algorithm that key was registered under. Fails when the validator is
+// unknown or its key does not have the length the algorithm requires. Block
+// signatures are verified with this algorithm, not with the one a signature
+// declares.
+int mxd_get_validator_verification_key(const uint8_t validator_id[32], uint8_t *out_key,
+                                       size_t out_capacity, uint8_t *out_algo_id);
 int mxd_test_register_validator_pubkey(const uint8_t validator_id[32], const uint8_t *pub, size_t pub_len);
 void mxd_test_clear_validator_pubkeys(void);
+// Test hook: delay after which a node that used up its retries at a height may propose there again.
+void mxd_test_set_own_block_rearm_ms(uint64_t ms);
 
 typedef struct {
     mxd_node_stake_t **nodes;
@@ -261,6 +270,13 @@ int mxd_get_my_signing_position(const mxd_rapid_table_t *table,
 // the canonical set, has already signed, or the committed order of
 // block->height cannot be derived (fail-loud, like mxd_get_my_signing_position).
 int mxd_signing_rank(const mxd_block_t *block, const uint8_t validator_id[32]);
+
+// Same rank, with the canonical order taken from the validator_scores of
+// `parent` instead of the block indexed at height-1. v12 block verification
+// uses it: a block is checked against the order its own parent commits.
+// With parent == NULL it is mxd_signing_rank.
+int mxd_signing_rank_from_parent(const mxd_block_t *block, const uint8_t validator_id[32],
+                                 const mxd_block_t *parent);
 
 // Earliest signed timestamp (ms) at which a signer of rank `rank` may take the
 // next chain position of `block`: the previous signature's timestamp plus

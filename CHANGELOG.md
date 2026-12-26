@@ -12,6 +12,203 @@ versions track the C library and tooling as a whole.
 
 ## [Unreleased]
 
+## [0.5.0] — Protocol v12, validated transaction and block acceptance
+
+The code behind the five mainnet validators since 2026-12-04. Protocol v12 is active on
+mainnet from block 60 (2026-12-05): a node running v0.4.0 or earlier cannot follow the chain
+past block 59. This release also closes the issues listed under Security, which affect
+v0.4.0 and earlier; a network of earlier nodes whose P2P port accepts connections from
+outside its validator set should upgrade first.
+
+### Changed
+
+- **Consensus — protocol v12 (`src/blockchain/mxd_block_accept.c`, `src/mxd_state_view.c`,
+  `src/blockchain/mxd_blockchain.c`, `src/mxd_blockchain_db.c`, `src/mxd_blockchain_sync.c`,
+  `src/blockchain/mxd_rsc.c`, `src/mxd_transaction.c`, `src/mxd_protocol_version.c`,
+  `src/blockchain/mxd_validator_management.c`):** block acceptance becomes a consensus
+  rule. Activation: mainnet height 60 (together with v11; blocks 54–59 stay v10), testnet
+  38100, devnet from genesis. Every validator must run this release before the activation
+  height; a node that does not will reject v12 blocks.
+  (1) A block is valid only if its version is the one its height requires, its proposer is
+  the primary or a fallback of the order its **parent** commits, the proposer signed position
+  0, every signer belongs to that order and every signature verifies (MXD-CONS-01 §3.6).
+  (2) The block hash binds the height and a root over the validator JOIN/EVICT entries, and
+  receivers recompute the Merkle, contract-state and validator-score roots.
+  (3) Every transaction of a block is validated in order against a view of the state left by
+  the parent, with the function admission already uses; identifiers are recomputed, a
+  transfer needs inputs, `BRIDGE_BURN` is not accepted, and a missing or spent input
+  invalidates the block (MXD-CONS-02 §4.4).
+  (4) A block and everything it changes are written in one batch; reorganizations undo the
+  local blocks with exact undo records and validate the incoming branch the same way, all or
+  nothing, bridge marks and admin state included (MXD-CONS-02 §4.5, §6.3).
+  (5) Bridge mints are checked in consensus for source chain, destination chain, authorized
+  contract, the oracle set recorded on chain and per-mint, per-day and total caps; admin
+  transactions for their nonce (MXD-API-01 §6.2).
+  (6) Checkpoints per network, a reorganization floor at the last checkpoint, and start-up
+  checks for the activation boundary (MXD-CONS-02 §7.1).
+  (7) Validator admission during the foundational phase (MXD-CONS-01 §4.3): on a network that
+  carries an admission list (mainnet, from the activation height), a JOIN entry is valid only
+  for a listed address, and an EVICT entry only when a validator of the committed order signs
+  it against itself or against an address that is not listed. Balance no longer decides, in
+  consensus, who joins or leaves. Testnet is not restricted; a devnet takes a list from
+  `MXD_DEVNET_ADMISSION_LIST`.
+  (8) A block is its hash and its transactions. Every transaction entry must be the exact
+  encoding of a transaction with its own identifier and none may repeat (MXD-CONS-01 §3.6 rule
+  2): the Merkle construction alone let a list with two transactions folded into one entry,
+  or with its tail repeated, share the roots, hash and signatures of the real one. A copy of
+  a stored block contributes signatures only, never transactions, and a candidate that broke a
+  rule is remembered by hash and transaction digest (MXD-CONS-02 §4.5).
+  (9) A block a node cannot judge (read error, no memory, a validator key it does not hold)
+  is reported as not evaluated (`MXD_ACCEPT_UNEVALUATED`) instead of invalid and is not
+  remembered against.
+  (10) The pending queue of mints and admin transactions follows the chain: an entry a stored
+  block carried is removed on every node, the contents of a block that was not stored return
+  through validated admission, a proposal abandoned with nothing valid left does not use up the
+  height, and an own block that is not accepted is retried at most three times.
+  (11) A block must commit an order for its children (non-empty validator scores), and a
+  proposer does not close a block without them, at any version from v4. The first v12 block
+  is judged only against a parent whose stored copy matches its own hash and roots. JOIN and
+  EVICT signatures are verified after the proposer and the validation chain. The key of an
+  identity that joins is recorded with its block on every path. A proposer drops a proposal
+  whose height another block took. The pre-v12 path no longer rewrites the record of a stored
+  block re-sent with another height.
+  (12) The transaction root of a v12 block hashes a transaction and an inner node under
+  different prefixes and commits the number of transactions (MXD-CONS-01 §3.6), so two
+  different lists cannot share a root. Blocks up to v11 keep the previous construction.
+  (13) The batch of a v12 block, and the state rewritten before the first one, are synced to
+  disk before the write returns, whatever options the database was opened with: a block the
+  node acknowledged survives a power cut.
+  (14) The start-up report names what it read: each bridge contract authorized on chain, the
+  size and threshold of the recorded oracle set, and how many validators of the committed
+  order the admission list was compared with. When that comparison could not run, a line
+  says so. The start-up check writes one line per checkpoint it verified, and one for a
+  checkpoint the chain has not reached yet. A node that starts with a v12 block at its tip
+  names the authorized contracts and the oracle set too, read from the state the v12 blocks
+  left; and when a v12 block that carries an admin transaction becomes part of the chain,
+  the node logs what it did (`Bridge contract AUTHORIZED via admin tx`, `... REVOKED ...`,
+  `Oracle set UPDATED via admin tx`), with the height of the block.
+  (15) On mainnet and on devnets, a block below the activation height is stored only if its
+  hash and its three roots are those of its content, on every path. Until now only the hash
+  of the header was recomputed. Testnet keeps the previous behaviour until its stored history
+  has been checked (the start-up line "Pre-v12 history" says which blocks do not pass).
+  Blocks below the activation height otherwise keep the rules they were produced under.
+- **Node HTTP API (`src/mxd_monitoring.c`):** `POST /bridge/authorize` answers `410` once the
+  next block is a v12 block; bridge contracts are authorized by an `AUTHORIZE_BRIDGE` admin
+  transaction only.
+- **Mempool (`src/mxd_mempool.c`):** entries older than one hour are removed
+  (`MXD_MEMPOOL_MAX_AGE_SEC`), a transaction that spends an input already spent by a pending
+  transaction is refused (first seen wins), and room is made in a full mempool only for a
+  transaction that is going to be stored. Tests: `tests/test_mempool_policy.c`.
+- **Block proposal (`src/mxd_block_proposer.c`, `src/blockchain/mxd_rsc.c`):** the
+  fallback-proposer clock runs only while a transaction or a bridge mint is pending. On a
+  dormant chain it kept cycling through the fallbacks, so when work arrived the primary and
+  whichever fallback was active both proposed for the same height. Entries that no longer
+  validate are dropped before a node decides there is something to propose.
+  Tests: `tests/test_proposer_timeout.c`.
+
+### Fixed
+
+- **Transactions (`src/mxd_transaction.c`):** the identifier of a v3 transaction was computed
+  over a buffer sized with the legacy oracle signature length even when no signature bytes
+  were written, so a bridge mint announcing a signature without a key hashed uninitialized
+  memory. That form no longer parses, the buffer is sized by what is written and zero-filled.
+- **Consensus (`src/blockchain/mxd_block_accept.c`):** a read error while reconciling the
+  chain-derived state before the first v12 block is reported instead of being taken for the
+  end of the keys.
+- **Memory growth (`src/mxd_transaction.c`, `src/mxd_block_proposer.c`,
+  `src/mxd_blockchain_db.c`, `src/mxd_mempool.c`):** `mxd_get_chain_id` kept the genesis block
+  it loaded on every call (`GET /chain_id` and the bridge submission path call it per
+  request); a proposal that stopped kept the transactions of its block; a block that could not
+  be read kept part of its arrays; and a mempool entry that left kept the public key and
+  signature of each input. Tests: `tests/test_v7_chain_id.c`, `tests/test_block_deserialize.c`.
+- **HTTP API (`src/mxd_http_api.c`):** reply allocations are checked, and the
+  function-not-found reply of a contract call is built before the function name is freed.
+
+### Security
+
+Every item of this section affects v0.4.0 and earlier. The mainnet validators run these fixes
+since 2026-12-04 and the v12 rules from block 60. The mainnet chain shows no use of any of
+them: its unspent outputs add up to the recorded supply and no transaction wrote over the
+output of another.
+
+- **Transactions from peers entered blocks without validation (`src/node/main.c`,
+  `src/mxd_mempool.c`, `src/mxd_block_proposer.c`):** a transaction received over P2P went
+  into the mempool as it came, and the proposer copied it into its block. With the two items
+  below, the holder of any unspent output could create value or write over an output of
+  another address, and an invalid transaction could leave the nodes on different tips. A
+  peer transaction now passes the validation of `POST /transaction` before it is stored or
+  relayed, the proposer validates each candidate again before inclusion, and a block that
+  does not apply to the proposer's own state is discarded instead of being stored and
+  broadcast. Tests: `tests/test_tx_admission.c`, `tests/test_proposer_inclusion.c`.
+- **Value conservation without overflow checks when a block was applied
+  (`src/mxd_blockchain_sync.c`):** the inputs and outputs of a transaction inside a block
+  were added without an overflow check, so outputs adding past 2^64 passed as a small
+  amount. From v12 every transaction of a block goes through the validation that admission
+  uses, which checks the sums (`src/blockchain/mxd_block_accept.c`).
+- **Transaction identifier taken from the wire (`src/mxd_transaction.c`):** outputs were
+  stored under the `tx_hash` field that came with the transaction, which is not part of the
+  signed data, so a transaction could place its outputs under the identifier of another one.
+  The identifier is recomputed on admission and before relay, and a v12 block is invalid if
+  an identifier in it is not the hash of its content (MXD-04 §10.1).
+- **Blocks stored without checking who built or signed them (rules before v12):** a node
+  stored the next block a peer sent without verifying its proposer or its signatures against
+  the validator set, and a version 2 transaction without inputs created outputs. Protocol
+  v12 makes block acceptance a consensus rule (see Changed).
+
+  These four were reported privately by **nonbangkok** on 2026-12-25 and 2026-12-26, against
+  v0.4.0.
+- **Genesis coordination stayed live on a running chain (`src/blockchain/mxd_rsc.c`,
+  `src/mxd_genesis_handler.c`):** after block 0 existed a peer could still register
+  validator keys and obtain a signature from the node key through `GENESIS_ANNOUNCE` and
+  `GENESIS_SIGN_REQUEST`. The handlers return without effect once the chain has a genesis
+  block. Tests: `tests/test_genesis_gate.c`.
+- **Out-of-bounds writes (`src/blockchain/mxd_rsc.c`, `src/mxd_p2p.c`):** the
+  `GENESIS_SIGN_RESPONSE` payload was assembled in a buffer 531 bytes short of an ML-DSA-87
+  signature, and the `PEERS` reply was sized for 100 peers but serialized every active one.
+  Tests: `tests/test_genesis_sign_response.c`, `tests/test_p2p_peers_payload.c`.
+- **Out-of-bounds read in transaction validation (`src/mxd_transaction.c`):** an input whose
+  public key buffer was shorter than its declared algorithm requires was read past its end,
+  reachable through `POST /transaction`. Such an input is refused before any verifier reads
+  it.
+- **Block signatures checked under the algorithm of the signature
+  (`src/blockchain/mxd_blockchain_validation.c`, `src/blockchain/mxd_rsc.c`):** the verifiers
+  of the validation chain took the algorithm from the signature being checked instead of the
+  validator's registered key, and did not look at the length of the key.
+  Tests: `tests/test_validation_chain_algo.c`.
+- **Deep-fork quorum counted over fields of the candidate (`src/mxd_blockchain_db.c`):** the
+  quorum that certifies a fork beyond `MXD_MAX_REORG_DEPTH` was computed over a count written
+  by whoever built the candidate, and any registered key counted as a signer. It is computed
+  over the order this node derives from the common ancestor, and only members of that order
+  count. Tests: `tests/test_deep_fork_quorum.c`.
+
+### Operators
+
+- The mainnet checkpoint table in `src/mxd_protocol_version.c` carries block 53. A block
+  produced after it and before the v12 pair is built gets its own row, with the hash the
+  validators agree on.
+- The mainnet admission list in `src/mxd_protocol_version.c` carries the addresses of the
+  five validators. A node of a network that restricts admission does not start with an
+  empty list. At start-up the node logs the list it carries, how many validators of the
+  committed order it compared it with, and every validator of that order that is not on it.
+  A node of a network that restricts admission refuses to start while that list is empty.
+- `MXD_DEVNET_V12_ACTIVATION_HEIGHT` (environment, decimal) sets the activation height of a
+  devnet at start-up, the same value on every node. A devnet whose genesis the node creates
+  needs 2 or more: a real genesis commits no validator order, so block 1 has to be produced
+  under the previous rules.
+- At start-up the node logs a digest of its unspent outputs with the block it refers to.
+  Compare that line on every validator before the activation height: the outputs are not
+  rebuilt from the chain, and validators that differ there split on the first transaction that
+  spends an output they disagree on.
+- At start-up the node logs how many stored pre-v12 blocks do not match their own hash or
+  roots. It changes nothing; compare the line across the validators.
+- At start-up the node logs how its bridge state (marks, authorized contracts, oracle set,
+  admin nonces) and recorded supply compare with the chain. A contract reported as authorized
+  on the node only needs its `AUTHORIZE_BRIDGE` transaction on chain before the activation
+  height, or mints through it stop being valid there.
+- The mainnet bridge caps (100,000 MXD per mint and per UTC day) are consensus parameters in
+  the binary. Raise them, with an activation height, before raising the daily cap of the
+  bridge contract above them.
+
 ## [0.4.0] — Protocol v11, HTTP response fix
 
 The code behind the five mainnet validators since 2026-11-08. Protocol v11 activates on

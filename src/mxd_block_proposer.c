@@ -81,6 +81,23 @@ static uint8_t* serialize_transaction_for_block(const mxd_transaction_t* tx, siz
 
 static mxd_block_proposer_t proposer_state = {0};
 
+// Inputs spent by the transactions already placed in the block being built.
+typedef struct {
+    uint8_t prev_tx_hash[64];
+    uint32_t output_index;
+} mxd_block_outpoint_t;
+
+static mxd_block_outpoint_t *block_outpoints = NULL;
+static size_t block_outpoint_count = 0;
+static size_t block_outpoint_capacity = 0;
+
+static void reset_block_outpoints(void) {
+    free(block_outpoints);
+    block_outpoints = NULL;
+    block_outpoint_count = 0;
+    block_outpoint_capacity = 0;
+}
+
 static uint64_t get_current_time_ms(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -110,6 +127,7 @@ int mxd_start_block_proposal(const uint8_t prev_hash[64], uint32_t height) {
         MXD_LOG_WARN("proposer", "Stopping existing block proposal before starting new one");
         mxd_stop_block_proposal();
     }
+    reset_block_outpoints();
     
     proposer_state.current_block = malloc(sizeof(mxd_block_t));
     if (!proposer_state.current_block) {
@@ -162,6 +180,67 @@ int mxd_add_transaction_to_block(const mxd_transaction_t* tx) {
     
     MXD_LOG_DEBUG("proposer", "Transaction added to block");
     return 0;
+}
+
+int mxd_include_transaction_in_block(mxd_transaction_t* tx) {
+    if (!tx || !proposer_state.is_proposing || !proposer_state.current_block ||
+        proposer_state.current_block->transaction_set_frozen) {
+        return MXD_INCLUDE_ERROR;
+    }
+
+    // Outputs without inputs are created by the protocol, never taken from
+    // the mempool.
+    if (tx->is_coinbase || tx->input_count == 0) {
+        return MXD_INCLUDE_INVALID;
+    }
+
+    // The block stores tx_hash and every node keys the created outputs on it,
+    // so it must be the identifier derived from the content, whatever the
+    // mempool copy carried.
+    if (mxd_calculate_tx_hash(tx, tx->tx_hash) != 0) {
+        return MXD_INCLUDE_ERROR;
+    }
+
+    // The state may have moved since the transaction was admitted (a block
+    // applied in between). Only what is valid now goes into the block.
+    if (mxd_validate_transaction(tx) != 0) {
+        return MXD_INCLUDE_INVALID;
+    }
+
+    // One input, one spender per block.
+    for (uint32_t i = 0; i < tx->input_count; i++) {
+        for (size_t j = 0; j < block_outpoint_count; j++) {
+            if (block_outpoints[j].output_index == tx->inputs[i].output_index &&
+                memcmp(block_outpoints[j].prev_tx_hash, tx->inputs[i].prev_tx_hash, 64) == 0) {
+                return MXD_INCLUDE_CONFLICT;
+            }
+        }
+    }
+
+    if (block_outpoint_count + tx->input_count > block_outpoint_capacity) {
+        size_t new_capacity = block_outpoint_capacity ? block_outpoint_capacity * 2 : 64;
+        while (new_capacity < block_outpoint_count + tx->input_count) {
+            new_capacity *= 2;
+        }
+        mxd_block_outpoint_t *grown = realloc(block_outpoints, new_capacity * sizeof(mxd_block_outpoint_t));
+        if (!grown) {
+            return MXD_INCLUDE_ERROR;
+        }
+        block_outpoints = grown;
+        block_outpoint_capacity = new_capacity;
+    }
+
+    if (mxd_add_transaction_to_block(tx) != 0) {
+        return MXD_INCLUDE_ERROR;
+    }
+
+    for (uint32_t i = 0; i < tx->input_count; i++) {
+        memcpy(block_outpoints[block_outpoint_count].prev_tx_hash, tx->inputs[i].prev_tx_hash, 64);
+        block_outpoints[block_outpoint_count].output_index = tx->inputs[i].output_index;
+        block_outpoint_count++;
+    }
+
+    return MXD_INCLUDE_OK;
 }
 
 // Add v3 transaction (bridge mint/burn) to current block being proposed
@@ -284,6 +363,12 @@ int mxd_stop_block_proposal(void) {
     }
     
     if (proposer_state.current_block) {
+        /* The transaction buffers and their array belong to the block */
+        for (uint32_t i = 0; i < proposer_state.current_block->transaction_count; i++) {
+            free(proposer_state.current_block->transactions[i].data);
+        }
+        free(proposer_state.current_block->transactions);
+
         if (proposer_state.current_block->validation_chain) {
             free(proposer_state.current_block->validation_chain);
         }
@@ -306,6 +391,7 @@ int mxd_stop_block_proposal(void) {
         proposer_state.current_block = NULL;
     }
     
+    reset_block_outpoints();
     proposer_state.is_proposing = 0;
     MXD_LOG_INFO("proposer", "Block proposal stopped");
     
@@ -384,6 +470,20 @@ int mxd_increment_retry_count(void) {
     uint32_t count = g_height_timeout.retry_count;
     pthread_mutex_unlock(&g_timeout_mutex);
     return count;
+}
+
+void mxd_hold_height_timeout(void) {
+    pthread_mutex_lock(&g_timeout_mutex);
+    g_height_timeout.retry_count = 0;
+    g_height_timeout.wait_start_time = get_current_time_ms();
+    pthread_mutex_unlock(&g_timeout_mutex);
+}
+
+void mxd_test_age_height_timeout(uint64_t ms) {
+    pthread_mutex_lock(&g_timeout_mutex);
+    g_height_timeout.wait_start_time = (g_height_timeout.wait_start_time > ms)
+                                           ? g_height_timeout.wait_start_time - ms : 0;
+    pthread_mutex_unlock(&g_timeout_mutex);
 }
 
 // Thread-safe accessor: Get both height and retry count atomically

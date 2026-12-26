@@ -139,6 +139,25 @@ int mxd_calculate_block_hash(const mxd_block_t *block, uint8_t hash[64]);
 int mxd_compute_proposer_order(uint32_t height, uint8_t *out_order,
                                uint32_t max, uint32_t *out_count);
 
+// v12: same ordering, taken from the validator_scores of an explicit parent
+// block instead of "the block the height index holds at height-1". Fails when
+// the parent commits no scores.
+int mxd_compute_proposer_order_from_parent(const mxd_block_t *parent, uint8_t *out_order,
+                                           uint32_t max, uint32_t *out_count);
+
+// Merkle root over the transaction entries, as the proposer computes it when
+// it freezes the block. Fails on an empty or missing entry.
+int mxd_calculate_merkle_root(const mxd_block_t *block, uint8_t root[64]);
+
+// v12: root over the JOIN/EVICT entries, bound into the block hash together
+// with the height (MXD-CONS-01 §3.6).
+int mxd_calculate_membership_root(const mxd_block_t *block, uint8_t root[64]);
+
+// Recompute merkle_root, contracts_state_root (v3+) and validator_scores_root
+// (v4+) from the block content and compare with the stored fields. Returns 0
+// iff all of them match.
+int mxd_verify_block_roots(const mxd_block_t *block);
+
 int mxd_calculate_contracts_state_root(const mxd_block_t *block, uint8_t root[64]);
 
 int mxd_calculate_validator_scores_root(const mxd_block_t *block, uint8_t root[64]);

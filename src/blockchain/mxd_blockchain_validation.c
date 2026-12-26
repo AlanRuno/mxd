@@ -197,9 +197,13 @@ static int verify_validation_chain_impl(const mxd_block_t *block, int check_time
         uint64_t ts_be = mxd_htonll(sig_i->timestamp);
         memcpy(msg + mo, &ts_be, 8); mo += 8;
 
-        uint8_t pubbuf[4096];
-        size_t publen = 0;
-        if (mxd_get_validator_public_key(sig_i->validator_id, pubbuf, sizeof(pubbuf), &publen) != 0) {
+        // The registered key decides the algorithm (and must have the length
+        // that algorithm requires); the algo_id carried by the signature is
+        // only checked against it. A signature declaring another algorithm
+        // is not a signature of this validator.
+        uint8_t pubbuf[4096] = {0};
+        uint8_t registered_algo = 0;
+        if (mxd_get_validator_verification_key(sig_i->validator_id, pubbuf, sizeof(pubbuf), &registered_algo) != 0) {
             return -1;
         }
 
@@ -209,8 +213,11 @@ static int verify_validation_chain_impl(const mxd_block_t *block, int check_time
         if (algo_id != MXD_SIGALG_ED25519 && algo_id != MXD_SIGALG_DILITHIUM5) {
             return -1;
         }
+        if (algo_id != registered_algo) {
+            return -1;
+        }
 
-        if (mxd_sig_verify(algo_id, sig_i->signature, sig_i->signature_length, msg, sizeof(msg), pubbuf) != 0) {
+        if (mxd_sig_verify(registered_algo, sig_i->signature, sig_i->signature_length, msg, sizeof(msg), pubbuf) != 0) {
             return -1;
         }
     }

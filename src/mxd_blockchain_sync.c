@@ -14,6 +14,7 @@
 #include "../include/mxd_endian.h"
 #include "../include/mxd_domain_tags.h"
 #include "../include/mxd_protocol_version.h"
+#include "../include/mxd_block_accept.h"
 #include <string.h>
 #include <time.h>
 #include <stdio.h>
@@ -141,6 +142,36 @@ static volatile uint32_t pending_blocks_end_height = 0;
 // Forward declaration for deserializing blocks from database format
 extern int mxd_deserialize_block_from_network(const uint8_t *data, size_t data_len, mxd_block_t *block);
 
+// What follows a v12 block becoming the tip through mxd_accept_block: the
+// same bookkeeping the pre-v12 paths do after mxd_store_block. The block is
+// already validated and committed; nothing here can undo that.
+static void v12_block_stored(const mxd_block_t *block, int load_scores) {
+    extern void mxd_set_finalized_height_external(uint32_t height);
+    extern int mxd_clear_processed_requests(const mxd_block_t *block);
+
+    mxd_set_finalized_height_external(block->height);
+
+    const mxd_rapid_table_t *t = mxd_get_rapid_table();
+    if (t && block->rapid_membership_count > 0) {
+        mxd_apply_membership_deltas((mxd_rapid_table_t *)t, block, NULL);
+    }
+    if (t && block->rapid_eviction_count > 0) {
+        mxd_apply_eviction_deltas((mxd_rapid_table_t *)t, block, NULL);
+    }
+    if (block->rapid_membership_count > 0 || block->rapid_eviction_count > 0) {
+        mxd_clear_processed_requests(block);
+    }
+    if (load_scores && t && block->validator_scores) {
+        mxd_load_scores_from_block((mxd_rapid_table_t *)t, block);
+        mxd_compute_chain_scores((mxd_rapid_table_t *)t);
+        mxd_sort_rapid_table_by_score((mxd_rapid_table_t *)t);
+    }
+
+    // Signatures that arrived before the block, then our own.
+    mxd_drain_pending_validation_sigs(block->block_hash);
+    mxd_sign_and_broadcast_block(block);
+}
+
 // Called by P2P layer when block data is received
 void mxd_handle_blocks_response(const uint8_t *data, size_t data_len, uint32_t block_index) {
     if (!data || data_len == 0) return;
@@ -184,6 +215,35 @@ void mxd_handle_blocks_response(const uint8_t *data, size_t data_len, uint32_t b
                 mxd_free_block(&block);
                 return;
             }
+        }
+
+        // A checkpointed height admits one block only.
+        if (!mxd_checkpoint_allows(mxd_get_network_type(), block.height, block.block_hash)) {
+            MXD_LOG_ERROR("sync", "Unsolicited block at height %u is not the checkpointed block of its height - REJECTING", block.height);
+            mxd_free_block(&block);
+            return;
+        }
+
+        // v12: one way in. The block is authenticated against its parent, its
+        // transactions are validated against a view of the state and it is
+        // committed in one batch, or nothing is written.
+        if (mxd_v12_applies(block.height)) {
+            int acc = mxd_accept_block(&block, NULL);
+            if (acc == MXD_ACCEPT_STORED) {
+                MXD_LOG_INFO("sync", "Accepted unsolicited block at height %u (validators=%u)",
+                             block.height, block.validation_count);
+                v12_block_stored(&block, 0);
+            } else if (acc == MXD_ACCEPT_DUPLICATE) {
+                // Already ours; sign it if we have not yet.
+                mxd_sign_and_broadcast_block(&block);
+            } else if (acc == MXD_ACCEPT_INVALID) {
+                MXD_LOG_ERROR("sync", "Unsolicited block at height %u is not valid - REJECTED", block.height);
+            } else {
+                MXD_LOG_DEBUG("sync", "Unsolicited block at height %u not added to the chain (outcome %d)",
+                              block.height, acc);
+            }
+            mxd_free_block(&block);
+            return;
         }
 
         // Check if we already have this block
@@ -974,6 +1034,34 @@ static int mxd_sync_block_range(uint32_t start_height, uint32_t end_height) {
             }
         }
 
+        // A checkpointed height admits one block only: a peer serving another
+        // history is not followed.
+        if (!mxd_checkpoint_allows(mxd_get_network_type(), block->height, block->block_hash)) {
+            MXD_LOG_ERROR("sync", "Synced block at height %u is not the checkpointed block of its height - REJECTING", h);
+            for (size_t bi = 0; bi < block_count; bi++) mxd_free_block(&blocks[bi]);
+            free(blocks);
+            break;
+        }
+
+        // v12: the same single way in as the unsolicited path. A block that
+        // is not accepted is not stored, and nothing above it can be accepted
+        // either, so the range stops here.
+        if (mxd_v12_applies(block->height)) {
+            int acc = mxd_accept_block(block, NULL);
+            int in_chain = (acc == MXD_ACCEPT_STORED || acc == MXD_ACCEPT_DUPLICATE);
+            if (acc == MXD_ACCEPT_STORED) {
+                v12_block_stored(block, 1);
+                MXD_LOG_INFO("sync", "Synced block at height %u", h);
+            } else if (!in_chain) {
+                MXD_LOG_ERROR("sync", "Synced block at height %u was not accepted (outcome %d)", h, acc);
+            }
+            for (size_t bi = 0; bi < block_count; bi++) mxd_free_block(&blocks[bi]);
+            free(blocks);
+            if (!in_chain) break;
+            synced++;
+            continue;
+        }
+
         // Require at least one valid signature for non-genesis synced blocks.
         // Full min_signatures enforcement (3+) is deferred until the validation
         // chain reliably accumulates multiple signatures per block.
@@ -1469,6 +1557,16 @@ int mxd_verify_and_add_validation_signature(mxd_block_t *block,
         MXD_LOG_DEBUG("sync", "Signature already exists for this block height");
         return -1;
     }
+
+    // A validator that is already in the chain of this block has nothing to
+    // add: its signature relayed again by a later signer, or a second one.
+    // Routine, not an error.
+    for (uint32_t i = 0; i < block->validation_count; i++) {
+        if (memcmp(block->validation_chain[i].validator_id, validator_id, 32) == 0) {
+            MXD_LOG_DEBUG("sync", "Validator already in the validation chain of block %u", block->height);
+            return -1;
+        }
+    }
     
     if (mxd_is_validator_blacklisted(validator_id) != 0) {
         MXD_LOG_WARN("sync", "Validator is blacklisted");
@@ -1788,6 +1886,15 @@ static int sign_and_broadcast_block_locked(const mxd_block_t *block) {
             MXD_LOG_DEBUG("sync", "Already signed block at height %u", block->height);
             return 0;
         }
+    }
+
+    // v12: a validator signs only the block its own chain holds at that
+    // height. The block was fetched by hash, and a fork candidate that lost
+    // is kept under its hash without ever having been applied here: signing
+    // it would vouch for content this node never validated.
+    if (mxd_v12_applies(block->height) && !mxd_block_is_canonical(block)) {
+        MXD_LOG_DEBUG("sync", "Not signing block %u: it is not the block of this chain at that height", block->height);
+        return 0;
     }
 
     // Determine our signing position in the sequential chain. For a block

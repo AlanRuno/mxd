@@ -782,6 +782,76 @@ int mxd_set_message_handler(mxd_message_handler_t handler) {
     return 0;
 }
 
+// Serialise the active entries of `peers` as a PEERS payload:
+//   [count:4][address:256 + port:2 + network_type_len:1 + network_type:N]...
+// The reply is capped at MXD_PEERS_PER_MESSAGE entries. The buffer is sized
+// for that cap, so the loop stops at the cap as well and every entry is
+// checked against the space left before it is written; the count field is the
+// number of entries actually present. Returns a malloc'ed buffer (caller
+// frees) with *out_len bytes in use, or NULL on allocation failure.
+uint8_t *mxd_p2p_build_peers_payload(const mxd_dht_node_t *peers, size_t peer_count,
+                                     size_t *out_len, size_t *out_count) {
+    if (out_len) *out_len = 0;
+    if (out_count) *out_count = 0;
+    if (!out_len || (!peers && peer_count > 0)) {
+        return NULL;
+    }
+
+    size_t active_count = 0;
+    for (size_t i = 0; i < peer_count; i++) {
+        if (peers[i].active) {
+            active_count++;
+        }
+    }
+    if (active_count > MXD_PEERS_PER_MESSAGE) {
+        active_count = MXD_PEERS_PER_MESSAGE;
+    }
+
+    size_t payload_size = sizeof(uint32_t) + active_count * MXD_PEERS_ENTRY_MAX_SIZE;
+    uint8_t *response = malloc(payload_size);
+    if (!response) {
+        return NULL;
+    }
+
+    size_t offset = sizeof(uint32_t);
+    size_t serialized_count = 0;
+    for (size_t i = 0; i < peer_count && serialized_count < active_count; i++) {
+        if (!peers[i].active) {
+            continue;
+        }
+        size_t network_type_len = strnlen(peers[i].network_type, sizeof(peers[i].network_type));
+        size_t entry_size = sizeof(peers[i].address) + sizeof(uint16_t) + 1 + network_type_len;
+        if (entry_size > payload_size - offset) {
+            break;
+        }
+        memcpy(response + offset, peers[i].address, sizeof(peers[i].address));
+        offset += sizeof(peers[i].address);
+        uint16_t port_be = htons(peers[i].port);
+        memcpy(response + offset, &port_be, sizeof(uint16_t));
+        offset += sizeof(uint16_t);
+        // Add network_type (length byte + string)
+        response[offset] = (uint8_t)network_type_len;
+        offset += 1;
+        if (network_type_len > 0) {
+            memcpy(response + offset, peers[i].network_type, network_type_len);
+            offset += network_type_len;
+        }
+        serialized_count++;
+        MXD_LOG_DEBUG("p2p", "Serializing peer %zu: %.255s:%d (network: %.*s)", serialized_count,
+                      peers[i].address, peers[i].port, (int)network_type_len, peers[i].network_type);
+    }
+
+    uint32_t count = htonl((uint32_t)serialized_count);
+    memcpy(response, &count, sizeof(uint32_t));
+
+    MXD_LOG_DEBUG("p2p", "PEERS response: serialized=%zu, payload_size=%zu, actual_offset=%zu",
+                 serialized_count, payload_size, offset);
+
+    *out_len = offset;
+    if (out_count) *out_count = serialized_count;
+    return response;
+}
+
 static void handle_get_peers_message(const char *address, uint16_t port, const void *payload, size_t length) {
     uint16_t peer_listening_port = port;
 
@@ -813,45 +883,14 @@ static void handle_get_peers_message(const char *address, uint16_t port, const v
 
     MXD_LOG_DEBUG("p2p", "GET_PEERS: total peers=%zu, active peers=%zu", peer_count, active_count);
 
-    // Cap peers per message to prevent integer overflow in allocation (C7)
-    if (active_count > 100) active_count = 100;
-
-    // New format: [count:4][address:256 + port:2 + network_type_len:1 + network_type:N]...
-    // Max size per peer: 256 + 2 + 1 + 32 = 291; max total: 4 + 100*291 = 29,104 bytes
-    size_t payload_size = sizeof(uint32_t) + (active_count * (256 + sizeof(uint16_t) + 1 + 32));
-    uint8_t *response = malloc(payload_size);
+    // At most MXD_PEERS_PER_MESSAGE peers go into one reply; the builder never
+    // writes past what it allocated, however many peers are active.
+    size_t offset = 0;
+    uint8_t *response = mxd_p2p_build_peers_payload(peers, peer_count, &offset, &active_count);
     if (!response) {
         MXD_LOG_ERROR("p2p", "Failed to allocate memory for PEERS response");
         return;
     }
-
-    uint32_t count = htonl((uint32_t)active_count);
-    memcpy(response, &count, sizeof(uint32_t));
-
-    size_t offset = sizeof(uint32_t);
-    size_t serialized_count = 0;
-    for (size_t i = 0; i < peer_count; i++) {
-        if (peers[i].active) {
-            memcpy(response + offset, peers[i].address, 256);
-            offset += 256;
-            uint16_t port_be = htons(peers[i].port);
-            memcpy(response + offset, &port_be, sizeof(uint16_t));
-            offset += sizeof(uint16_t);
-            // Add network_type (length byte + string)
-            uint8_t network_type_len = (uint8_t)strlen(peers[i].network_type);
-            response[offset] = network_type_len;
-            offset += 1;
-            if (network_type_len > 0) {
-                memcpy(response + offset, peers[i].network_type, network_type_len);
-                offset += network_type_len;
-            }
-            serialized_count++;
-            MXD_LOG_DEBUG("p2p", "Serializing peer %zu: %s:%d (network: %s)", serialized_count, peers[i].address, peers[i].port, peers[i].network_type);
-        }
-    }
-
-    MXD_LOG_DEBUG("p2p", "PEERS response: count=%zu, serialized=%zu, payload_size=%zu, actual_offset=%zu",
-                 active_count, serialized_count, payload_size, offset);
 
     if (mxd_send_message(address, peer_listening_port, MXD_MSG_PEERS, response, offset) != 0) {
         MXD_LOG_WARN("p2p", "Failed to send PEERS response to %s:%d", address, peer_listening_port);
@@ -893,45 +932,14 @@ static void handle_get_peers_on_socket(int sock, const char *address, uint16_t p
 
     MXD_LOG_DEBUG("p2p", "GET_PEERS (socket): total peers=%zu, active peers=%zu", peer_count, active_count);
 
-    // Cap peers per message to prevent integer overflow in allocation (C7)
-    if (active_count > 100) active_count = 100;
-
-    // New format: [count:4][address:256 + port:2 + network_type_len:1 + network_type:N]...
-    // Max size per peer: 256 + 2 + 1 + 32 = 291; max total: 4 + 100*291 = 29,104 bytes
-    size_t payload_size = sizeof(uint32_t) + (active_count * (256 + sizeof(uint16_t) + 1 + 32));
-    uint8_t *response = malloc(payload_size);
+    // At most MXD_PEERS_PER_MESSAGE peers go into one reply; the builder never
+    // writes past what it allocated, however many peers are active.
+    size_t offset = 0;
+    uint8_t *response = mxd_p2p_build_peers_payload(peers, peer_count, &offset, &active_count);
     if (!response) {
         MXD_LOG_ERROR("p2p", "Failed to allocate memory for PEERS response");
         return;
     }
-
-    uint32_t count = htonl((uint32_t)active_count);
-    memcpy(response, &count, sizeof(uint32_t));
-
-    size_t offset = sizeof(uint32_t);
-    size_t serialized_count = 0;
-    for (size_t i = 0; i < peer_count; i++) {
-        if (peers[i].active) {
-            memcpy(response + offset, peers[i].address, 256);
-            offset += 256;
-            uint16_t port_be = htons(peers[i].port);
-            memcpy(response + offset, &port_be, sizeof(uint16_t));
-            offset += sizeof(uint16_t);
-            // Add network_type (length byte + string)
-            uint8_t network_type_len = (uint8_t)strlen(peers[i].network_type);
-            response[offset] = network_type_len;
-            offset += 1;
-            if (network_type_len > 0) {
-                memcpy(response + offset, peers[i].network_type, network_type_len);
-                offset += network_type_len;
-            }
-            serialized_count++;
-            MXD_LOG_DEBUG("p2p", "Serializing peer %zu (socket): %s:%d (network: %s)", serialized_count, peers[i].address, peers[i].port, peers[i].network_type);
-        }
-    }
-
-    MXD_LOG_DEBUG("p2p", "PEERS response (socket): count=%zu, serialized=%zu, payload_size=%zu, actual_offset=%zu",
-                 active_count, serialized_count, payload_size, offset);
 
     // Atomically check if this socket has a session token
     uint8_t session_token[16];

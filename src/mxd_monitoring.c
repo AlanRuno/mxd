@@ -10,6 +10,7 @@
 #include "../include/mxd_mempool.h"
 #include "../include/mxd_blockchain.h"
 #include "../include/mxd_blockchain_db.h"
+#include "../include/mxd_protocol_version.h"
 #include "../include/mxd_blockchain_sync.h"
 #include "../include/mxd_rsc.h"
 #include "metrics/mxd_prometheus.h"
@@ -2523,6 +2524,19 @@ static void handle_http_request(int client_socket) {
             // Body: {"contract_hash": "128 hex chars"}
             extern rocksdb_t* mxd_get_rocksdb_db(void);
             extern rocksdb_writeoptions_t* mxd_get_rocksdb_writeoptions(void);
+            // From the v12 activation height the authorized contracts are a
+            // consensus input read from chain state: a contract written here
+            // would be authorized on this node alone and the node would accept
+            // mints the rest of the network rejects. The route answers 410 once
+            // the next block is a v12 block; an AUTHORIZE_BRIDGE admin
+            // transaction is the only way to authorize a contract.
+            uint32_t v12_count = 0;
+            int v12_next = (mxd_get_blockchain_height(&v12_count) == 0 && mxd_v12_applies(v12_count));
+            if (v12_next && check_admin_token(auth_header)) {
+                MXD_LOG_WARN("monitoring", "Rejected POST /bridge/authorize: contracts are authorized on chain only (protocol v12)");
+                response_body = "{\"error\":\"Bridge contracts are authorized by an AUTHORIZE_BRIDGE admin transaction only\"}";
+                status_code = 410;
+            } else
             if (!check_admin_token(auth_header)) {
                 MXD_LOG_WARN("monitoring", "Rejected unauthenticated POST /bridge/authorize");
                 response_body = "{\"error\":\"Unauthorized\"}";

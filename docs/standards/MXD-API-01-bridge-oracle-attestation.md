@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | **Status** | Draft |
-| **Version** | 1.0.0 |
+| **Version** | 1.1.0 |
 | **Created** | 2026-05-06 |
-| **Updated** | 2026-05-06 |
+| **Updated** | 2026-12-03 |
 | **Author(s)** | MXD Project |
 | **Requires** | MXD-01, MXD-03 |
 
@@ -140,6 +140,34 @@ On all validations passing, the node proceeds to construct and broadcast a `brid
 
 The node's `bridge_oracle_pubkeys` allowlist is configured at start-up (per `include/mxd_config.h`'s `http.bridge_oracle_pubkeys` array). The allowlist is **not** drawn from the validator set — bridge oracles are a separate role from block-producing validators, and conflating them would conflate trust models. Operational policy MAY establish a single physical operator running both an oracle and a validator, but the cryptographic identities (and therefore the keypairs) MUST remain distinct because the spec layers (MXD-API-01 vs. MXD-CONS-01) bind to different domain tags.
 
+### 6.2 Consensus rules for bridge mints and admin transactions (protocol v12)
+
+From the v12 activation height (MXD-00 block-version registry, row 12) the rules below are evaluated by every node when it validates a block (MXD-CONS-02 §4.4), against the state left by the block's parent. A transaction that breaks one of them invalidates its block.
+
+A `BRIDGE_MINT` is valid only if:
+
+1. It has no inputs and exactly one output, equal to the recipient and amount of its payload; the amount is positive and the recipient is not the zero address.
+2. `source_chain_id` is the source chain of the network: `56` (BSC mainnet) on MXD mainnet, `97` (BSC testnet) on MXD testnet; a devnet accepts either.
+3. `mxd_chain_id` equals the chain identifier of §5. An attestation signed for another chain, or with the zero fallback of §5.2, is not mintable.
+4. `bridge_contract` is authorized in chain state (`bridge_auth:`), that is, by an `ADMIN_AUTHORIZE_BRIDGE` not followed by an `ADMIN_REVOKE_BRIDGE`. Authorizations and revocations earlier in the same block count.
+5. Its attestations reach the threshold of the oracle set recorded on chain (`admin:oracle_set`), with distinct signers that belong to that set. If no set is recorded on chain the mint is invalid; the node configuration (§6.1) is not consulted.
+6. `source_tx_hash` has not been minted on this chain (§9.4). The mark is chain state: it is written with the block and reverted with it.
+7. Caps, fixed per network and per height in the node binary:
+   - `amount ≤ max_per_mint`;
+   - the sum of the amounts minted in blocks whose `timestamp / 86400` equals that of this block does not exceed `max_per_day`;
+   - the total supply after the mint does not exceed `max_total_supply`.
+
+   Mainnet: `max_per_mint = max_per_day = 100 000 MXD`, `max_total_supply = 2^63 − 1` base units. Testnet and devnet: no per-mint or per-day cap. The per-day cap of the MXD side MUST stay at or above the daily cap of the bridge contract on the source chain: a deposit the contract admits and this cap does not cannot be minted until a binary with a higher cap is active.
+
+An admin transaction is valid only if:
+
+8. It carries at least `MXD_ADMIN_MIN_ORACLE_SIGS` valid signatures from distinct members of the oracle set recorded on chain. Only when the chain records no set, an `ADMIN_UPDATE_ORACLE_SET` is checked against the configured list of §6.1, to record the first set.
+9. None of its `(signer, nonce)` pairs has been used by an admin transaction of this chain. The used pairs are chain state.
+
+The caps live in the binary and not in an admin-settable parameter because admin transactions are signed by the oracles: a cap the oracle quorum could raise would not bound what a compromised quorum can mint. The day of the per-day cap comes from the block timestamp, which MUST NOT be earlier than the parent's (MXD-CONS-01 §3.6 rule 9).
+
+**State the rules read.** The bridge marks, the authorized contracts, the oracle set, the admin nonces and the total supply are functions of the chain. Before the first v12 block is applied, a node recomputes them from the pre-v12 blocks and corrects its database where it differs (a contract authorized through a node-local route, a mark left by a block that was never stored, admin effects missed across a pre-v12 reorganization). At start-up the same comparison is reported without changing anything. The node-local `POST /bridge/authorize` route answers `410` once the next block is a v12 block.
+
 ## 7. BSC-side requirements (informative)
 
 For a BSC bridge contract to interoperate with an MXD-API-01 v7 oracle, the contract MUST emit a `Deposit` event whose `mxdRecipient` field is `bytes32`:
@@ -211,3 +239,4 @@ The v7 cutover is a one-shot wire flip; the oracle and the node must redeploy to
 | Date | Version | Change |
 |---|---|---|
 | 2026-05-06 | 1.0.0 | Initial draft. Formalizes the v7 220-byte canonical message, the SHA-512-based `mxd_chain_id`, the addr32 recipient, and the oracle-allowlist policy. Closes audit findings M6-1, L6-3, and the C5-1 cross-chain replay rule. |
+| 2026-12-03 | 1.1.0 | §6.2: from protocol v12 the source chain per network, `mxd_chain_id`, the authorized contract, the on-chain oracle set (no configuration fallback), the per-mint, per-day and total caps and the admin nonce are consensus rules; the state they read is derived from the chain. |

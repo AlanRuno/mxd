@@ -9,6 +9,16 @@ void mxd_genesis_message_handler(const char *address, uint16_t port,
                                   mxd_message_type_t type,
                                   const void *payload,
                                   size_t payload_length) {
+    // Genesis coordination ends when the chain has a genesis block. After
+    // that these messages carry no protocol meaning, so they are dropped
+    // before parsing: a running node must not sign, register keys or grow
+    // coordination state on behalf of a peer.
+    if (mxd_genesis_block_stored()) {
+        MXD_LOG_DEBUG("genesis", "Ignoring genesis message type=%d from %s:%u: chain already has a genesis block",
+                      type, address, port);
+        return;
+    }
+
     MXD_LOG_INFO("genesis", "Genesis handler invoked: type=%d len=%zu from %s:%u", 
                  type, payload_length, address, port);
     switch (type) {

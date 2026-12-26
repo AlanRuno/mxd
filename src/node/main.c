@@ -18,6 +18,7 @@
 #include "../include/mxd_p2p.h"
 #include "../include/mxd_rsc.h"
 #include "../include/mxd_blockchain_db.h"
+#include "../include/mxd_block_accept.h"
 #include "../include/mxd_blockchain.h"
 #include "../include/mxd_logging.h"
 #include "../include/mxd_monitoring.h"
@@ -44,7 +45,7 @@ extern void mxd_validation_message_handler(const char *address, uint16_t port,
                                            const void *payload,
                                            size_t payload_length);
 
-// Handle incoming P2P transaction: deserialize and add to local mempool.
+// Handle incoming P2P transaction: deserialize, validate and add to local mempool.
 // Uses the canonical mxd_deserialize_transaction (per MXD-04 v1.1.x wire format
 // with chain_id u32, addr32 outputs, tx_hash[64] broadcast hint, no is_coinbase
 // byte). The hand-rolled parser previously here was for the pre-v1.1.x format
@@ -52,18 +53,23 @@ extern void mxd_validation_message_handler(const char *address, uint16_t port,
 static void handle_p2p_transaction(const void *payload, size_t payload_length) {
     if (!payload || payload_length == 0) return;
 
-    mxd_transaction_t tx;
-    memset(&tx, 0, sizeof(mxd_transaction_t));
-
-    if (mxd_deserialize_transaction((const uint8_t *)payload, payload_length, &tx) != 0) {
-        MXD_LOG_DEBUG("node", "P2P transaction deserialize failed (len=%zu)", payload_length);
+    // A transaction from a peer is held to the same rules as one submitted
+    // over HTTP before it enters the mempool: canonical identifier, valid
+    // signatures, existing unspent inputs, conservation and chain_id (see
+    // mxd_mempool_admit_wire_transaction). Returns non-zero when the
+    // transaction is rejected or already present.
+    uint8_t *relay = NULL;
+    size_t relay_len = 0;
+    if (mxd_mempool_admit_wire_transaction((const uint8_t *)payload, payload_length,
+                                           &relay, &relay_len) != 0) {
+        MXD_LOG_DEBUG("node", "P2P transaction not admitted (len=%zu)", payload_length);
         return;
     }
 
-    // Add to local mempool (returns non-zero if already present).
-    if (mxd_add_to_mempool(&tx, MXD_PRIORITY_MEDIUM) == 0) {
+    if (relay && relay_len >= 96) {
+        // The serialization carries the canonical tx_hash after the 32-byte header.
         char hash_hex[17] = {0};
-        for (int i = 0; i < 8; i++) snprintf(hash_hex + i*2, 3, "%02x", tx.tx_hash[i]);
+        for (int i = 0; i < 8; i++) snprintf(hash_hex + i*2, 3, "%02x", relay[32 + i]);
         MXD_LOG_DEBUG("node", "Added P2P transaction %s... to mempool", hash_hex);
 
         // LIVENESS FIX (gossip-B): re-flood newly-accepted transactions to our
@@ -72,14 +78,16 @@ static void handle_p2p_transaction(const void *payload, size_t payload_length) {
         // so a tx only reached the submitter's immediate neighbours. On the
         // dormant-chain design (a proposer only builds a block when its OWN
         // mempool is non-empty), a tx that never reaches the current proposer
-        // leaves the chain stalled. Re-broadcasting the raw payload here makes
-        // gossip a proper flood. Gated on the "newly added" (==0) return so
-        // duplicates are NOT re-sent — the flood terminates once every peer has
-        // seen the tx (no broadcast storm).
-        mxd_broadcast_message(MXD_MSG_TRANSACTIONS, payload, payload_length);
+        // leaves the chain stalled. Re-broadcasting here makes gossip a proper
+        // flood. Gated on the "newly added" (==0) return so duplicates are NOT
+        // re-sent — the flood terminates once every peer has seen the tx (no
+        // broadcast storm). What is forwarded is the canonical serialization
+        // of the admitted transaction, not the bytes that arrived, so the
+        // tx_hash field and any trailing bytes chosen by the sender stop here.
+        mxd_broadcast_message(MXD_MSG_TRANSACTIONS, relay, relay_len);
     }
 
-    mxd_free_transaction(&tx);
+    free(relay);
 }
 
 static void mxd_message_multiplexer(const char *address, uint16_t port,
@@ -315,6 +323,18 @@ static void *auto_join_thread_func(void *arg) {
                           "JOIN refused: this node's identity is %s but protocol v10 (active at height %u) admits only "
                           "Dilithium5 validators. Generate a new identity with 'mxd_keygen --algo dilithium5', fund it and restart.",
                           mxd_sig_alg_name(node_algo_id), blockchain_height);
+            last_submit_ms = now_ms;  /* re-check after the cooldown instead of spamming the log */
+            continue;
+        }
+
+        /* v12, foundational phase: where admission is restricted, only an
+         * address on the admission list of the network may JOIN. */
+        if (mxd_validator_admission_restricted(mxd_get_network_type(), blockchain_height) &&
+            !mxd_validator_listed(mxd_get_network_type(), blockchain_height, node_address)) {
+            MXD_LOG_ERROR("auto-join",
+                          "JOIN refused: the address of this node is not on the validator admission list of this network "
+                          "(height %u). During the foundational phase a validator is added by a release that lists its address.",
+                          blockchain_height);
             last_submit_ms = now_ms;  /* re-check after the cooldown instead of spamming the log */
             continue;
         }
@@ -717,6 +737,50 @@ int main(int argc, char** argv) {
         } else if (repaired < 0) {
             MXD_LOG_ERROR("node", "Height index could not be fully repaired — a resync of this node may be required");
         }
+    }
+
+    // v12: the database must hold the checkpointed chain, and no pre-v12
+    // block may sit at a v12 height (a node upgraded after the activation).
+    {
+        int removed = mxd_v12_startup_check(NULL);
+        if (removed < 0) {
+            MXD_LOG_ERROR("node", "Start-up check failed: this database does not hold the chain of this network; refusing to start");
+            return 1;
+        }
+        if (removed > 0) {
+            MXD_LOG_WARN("node", "Start-up check removed %d block(s) built without v12 after the activation height; they will be resynchronized", removed);
+        }
+    }
+
+    // v12: the bridge marks, authorized contracts, oracle set, admin nonces
+    // and total supply the v12 rules read must be functions of the chain.
+    // Report here, at start-up, how the database compares with the pre-v12
+    // chain; the differences are corrected once, before the first v12 block
+    // is applied (mxd_accept_block). An operator who sees a contract that is
+    // authorized on this node only has until the activation height to get its
+    // AUTHORIZE_BRIDGE transaction on chain. Once the tip is a v12 block there
+    // is nothing to compare; the same call then names, from the stored state,
+    // the contracts that are authorized and the oracle set in force.
+    {
+        mxd_v12_state_report_t report;
+        if (mxd_v12_rebuild_derived_state(0, &report) != 0) {
+            MXD_LOG_ERROR("node", "Chain-derived state could not be compared with the chain");
+        }
+    }
+
+    // v12: the unspent outputs are not rebuilt from the chain. Say what this
+    // node holds, for the operator to compare across the validators.
+    (void)mxd_v12_utxo_report(NULL, NULL, NULL);
+
+    // v12: say which stored pre-v12 blocks do not match their own hash or
+    // roots. Nothing is changed; the line is for the operator.
+    (void)mxd_v12_history_report(NULL, NULL);
+
+    // v12: say which validator admission list this binary carries and how it
+    // compares with the validators the tip commits.
+    if (mxd_v12_admission_report(NULL) == MXD_ADMISSION_EMPTY) {
+        MXD_LOG_ERROR("node", "This network restricts validator admission and the admission list of this binary is empty; refusing to start");
+        return 1;
     }
     log_memory_usage("after_utxo_db");
 

@@ -4,7 +4,7 @@ Post-quantum payment and settlement infrastructure built in Mexico. A UTXO-based
 
 ## Overview
 
-MXD is a layer-1 settlement network designed for efficient, secure, and accessible digital payments. Mainnet has been live since 2026-05-18 and runs protocol v10 (v8 activated at height 20, v9 at 30, v10 at 52). Since 2026-10-09 all five validators operate ML-DSA-87 (Dilithium5) identities, and from protocol v10 only Dilithium5 identities can be admitted as validators. Validator rankings are embedded in block headers for transparent, deterministic proposer selection.
+MXD is a layer-1 settlement network designed for efficient, secure, and accessible digital payments. Mainnet has been live since 2026-05-18 and runs protocol v12 (v8 activated at height 20, v9 at 30, v10 at 52, v11 and v12 at 60). Since 2026-10-09 all five validators operate ML-DSA-87 (Dilithium5) identities, and from protocol v10 only Dilithium5 identities can be admitted as validators. From protocol v12 block acceptance is a consensus rule: every node checks that the proposer and the signers of a block belong to the validator order its parent commits, and validates every transaction in it. Validator rankings are embedded in block headers for transparent, deterministic proposer selection.
 
 MXD is infrastructure, not a crypto-asset offering: the network exists so that institutions, businesses, and developers can clear and settle transactions and tokenize assets and processes on a ledger that is already resistant to quantum attacks. The native unit (MXD) is the network's internal unit of account for metering and settling activity.
 
@@ -103,9 +103,9 @@ Configuration is via a JSON file. Key fields: `node_id`, `network_type`, `port`,
 
 ### Networks
 
-| Network | `chain_id` | Status (2026-10-11) |
+| Network | `chain_id` | Status (2026-12-25) |
 |---------|-----------|---------------------|
-| Mainnet | `0x4D580001` | Live since 2026-05-18. Five validators operated by Runo Networks, all ML-DSA-87 identities since 2026-10-09 (protocol v10 since block 52); public read API on port **8080**, P2P on port **8000**. Explorer and wallet: https://mxd.network |
+| Mainnet | `0x4D580001` | Live since 2026-05-18. Five validators operated by Runo Networks, all ML-DSA-87 identities since 2026-10-09; protocol v12 since block 60 (2026-12-05). During the foundational phase the validator set is the admission list carried by the release (MXD-CONS-01 §4.3), and P2P on port **8000** is open between the validators only. Public read API and `POST /transaction` on port **8080**. Explorer and wallet: https://mxd.network |
 | Testnet | `0x4D580002` | Public fleet offline. Run your own nodes with the testnet configuration if you need one. |
 
 The node takes its chain id from the `MXD_CHAIN_ID` environment variable (`mainnet` by default, `testnet` for a testnet node).
@@ -135,7 +135,7 @@ for the full list and the request/response formats.
 
 ## Bridge Support
 
-MXD includes a native bridge endpoint (`/bridge/submit`) for the network's **one-way, inbound** bridge: assets move from BNB Smart Chain into MXD (BNB → MXD), never the other way. Bridge mint transactions use the v3 transaction format and are validated against the bridge oracle before inclusion in a block.
+MXD includes a native bridge endpoint (`/bridge/submit`) for the network's **one-way, inbound** bridge: assets move from BNB Smart Chain into MXD (BNB → MXD), never the other way. Bridge mint transactions use the v3 transaction format. From protocol v12 every node verifies the attestations of a mint against the oracle set recorded on chain (3 of 5) when it validates the block, together with the source chain, the authorized contract and the per-mint and daily caps.
 
 Live deployment (BNB Smart Chain mainnet, chain id 56):
 

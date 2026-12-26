@@ -216,6 +216,23 @@ typedef enum {
 mxd_peer_liveness_t mxd_p2p_peer_liveness(time_t now, time_t activated_at, time_t last_sent,
                                           time_t last_received, int interval_s, int timeout_s);
 
+// PEERS reply (answer to GET_PEERS):
+//   [count:4][address:256 + port:2 + network_type_len:1 + network_type:N]...
+// One reply carries at most MXD_PEERS_PER_MESSAGE entries; an entry takes at
+// most MXD_PEERS_ENTRY_MAX_SIZE bytes on the wire.
+#include "mxd_dht.h"
+#define MXD_PEERS_PER_MESSAGE 100
+#define MXD_PEERS_ENTRY_MAX_SIZE (256 + sizeof(uint16_t) + 1 + 32)
+
+// Build the PEERS payload from the active entries of `peers` (pure function,
+// unit-tested). Never serialises more than MXD_PEERS_PER_MESSAGE entries and
+// never writes past the buffer it allocates; the count field equals the
+// number of entries written. *out_len receives the payload length and
+// *out_count (optional) the number of entries. Returns a malloc'ed buffer the
+// caller frees, or NULL on allocation failure.
+uint8_t *mxd_p2p_build_peers_payload(const mxd_dht_node_t *peers, size_t peer_count,
+                                     size_t *out_len, size_t *out_count);
+
 // Get node's public and private keys
 int mxd_get_node_keys(uint8_t *public_key_out, uint8_t *private_key_out);
 int mxd_get_node_algo_id(uint8_t *out_algo_id);

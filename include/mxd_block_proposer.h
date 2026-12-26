@@ -45,6 +45,20 @@ int mxd_start_block_proposal(const uint8_t prev_hash[64], uint32_t height);
 // Add transaction to current block
 int mxd_add_transaction_to_block(const mxd_transaction_t* tx);
 
+// Outcome of mxd_include_transaction_in_block.
+#define MXD_INCLUDE_OK         0   // added to the block
+#define MXD_INCLUDE_INVALID  (-1)  // does not validate against the current state: drop it
+#define MXD_INCLUDE_CONFLICT (-2)  // spends an input a transaction of this block already spends: drop it
+#define MXD_INCLUDE_ERROR    (-3)  // not added (no open proposal, allocation failure): keep it
+
+// Add a mempool transaction to the block being built, after checking it.
+// tx->tx_hash is overwritten with the identifier recomputed from the content,
+// the transaction must pass mxd_validate_transaction against the current UTXO
+// state, and none of its inputs may already be spent by a transaction placed
+// in this block. A block carrying one transaction its peers cannot apply is
+// rejected whole, so nothing unchecked is allowed in.
+int mxd_include_transaction_in_block(mxd_transaction_t* tx);
+
 // Add v3 transaction to current block (bridge mints/burns)
 int mxd_add_transaction_v3_to_block(const mxd_transaction_v3_t* tx);
 
@@ -70,6 +84,14 @@ uint32_t mxd_get_timeout_height(void);
 int mxd_start_height_timeout(uint32_t height, const uint8_t *expected_proposer);
 int mxd_check_timeout_expired(void);
 int mxd_increment_retry_count(void);
+
+// Hold the fallback clock at zero: back to the primary (retry 0) with the wait
+// restarted now. Called on every tick in which there is nothing to propose,
+// so the timeout only ever measures time during which a proposal was due.
+void mxd_hold_height_timeout(void);
+
+// Test hook: make the current wait `ms` milliseconds older.
+void mxd_test_age_height_timeout(uint64_t ms);
 
 #ifdef __cplusplus
 }

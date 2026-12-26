@@ -120,8 +120,10 @@ add_library(mxd SHARED
     src/blockchain/mxd_validator_management.c
     src/blockchain/mxd_fork_choice.c
     src/blockchain/mxd_block_delta.c
+    src/blockchain/mxd_block_accept.c
     src/mxd_transaction.c
     src/mxd_utxo.c
+    src/mxd_state_view.c
     src/mxd_mempool.c
     src/mxd_block_proposer.c
     src/mxd_p2p.c

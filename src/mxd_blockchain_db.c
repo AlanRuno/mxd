@@ -11,6 +11,9 @@
 #include "../include/mxd_block_delta.h"
 #include "../include/mxd_mempool.h"
 #include "../include/mxd_transaction.h"
+#include "../include/mxd_protocol_version.h"
+#include "../include/mxd_block_accept.h"
+#include "../include/mxd_state_view.h"
 #include <rocksdb/c.h>
 #include <stdlib.h>
 #include <string.h>
@@ -542,6 +545,7 @@ static int deserialize_block(const uint8_t *data, size_t data_len, mxd_block_t *
                 MXD_LOG_ERROR("blockchain_db", "Block %u has truncated validator_scores data", block->height);
                 if (block->validation_chain) { free(block->validation_chain); block->validation_chain = NULL; }
                 if (block->rapid_membership_entries) { free(block->rapid_membership_entries); block->rapid_membership_entries = NULL; }
+                if (block->rapid_eviction_entries) { free(block->rapid_eviction_entries); block->rapid_eviction_entries = NULL; }
                 return -1;  // Reject malformed block
             } else {
                 block->validator_scores = malloc(block->validator_scores_count * sizeof(mxd_validator_score_entry_t));
@@ -594,12 +598,22 @@ static int deserialize_block(const uint8_t *data, size_t data_len, mxd_block_t *
         memcpy(&tx_count_be, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
         block->transaction_count = ntohl(tx_count_be);
 
+        // Every transaction takes at least its 4-byte length prefix, so what is
+        // left of the data bounds how many there can be. The count on the wire
+        // is not a size to allocate; reading stops at the same entry as before.
+        size_t readable = (size_t)(end - ptr) / sizeof(uint32_t);
+        if (block->transaction_count > readable) {
+            block->transaction_count = (uint32_t)readable;
+        }
+
         if (block->transaction_count > 0) {
             block->transactions = calloc(block->transaction_count, sizeof(mxd_block_transaction_t));
             if (!block->transactions) {
                 block->transaction_count = 0;
                 // Clean up previously allocated arrays
                 if (block->validation_chain) { free(block->validation_chain); block->validation_chain = NULL; }
+                if (block->rapid_membership_entries) { free(block->rapid_membership_entries); block->rapid_membership_entries = NULL; }
+                if (block->rapid_eviction_entries) { free(block->rapid_eviction_entries); block->rapid_eviction_entries = NULL; }
                 if (block->validator_scores) { free(block->validator_scores); block->validator_scores = NULL; }
                 return -1;
             } else {
@@ -1042,9 +1056,47 @@ int mxd_store_block(const mxd_block_t *block) {
         return -1;
     }
 
+    /* Below the v12 activation height too, a block is what its header says:
+     * the hash is the hash of the header, and the transactions and the
+     * validator scores are the ones the header commits to. The blocks of the
+     * chains that exist pass this (the "Pre-v12 history" line of the start-up
+     * report says so on each node), so it is a rule of ingestion on every
+     * path: a peer cannot hand over another body under a known hash, and a
+     * checkpoint pins the content of a block, not only its hash field. From
+     * the activation height the v12 path checks the same and more. It holds
+     * on the networks whose history is known to pass it. */
+    if (!mxd_v12_applies(block->height) && mxd_pre_v12_content_is_checked(mxd_get_network_type())) {
+        uint8_t computed[64];
+        if (mxd_calculate_block_hash(block, computed) != 0 ||
+            memcmp(computed, block->block_hash, 64) != 0 ||
+            mxd_verify_block_roots(block) != 0) {
+            MXD_LOG_ERROR("fork_choice", "Refusing block h=%u: it is not the block its hash names (the hash or the roots do not match its content)",
+                          block->height);
+            return -1;
+        }
+    }
+
+    /* A checkpointed height admits one block only, on every path and for
+     * every protocol version. */
+    if (!mxd_checkpoint_allows(mxd_get_network_type(), block->height, block->block_hash)) {
+        MXD_LOG_ERROR("fork_choice", "Refusing block h=%u: it is not the checkpointed block of its height", block->height);
+        return -1;
+    }
+
     /* Genesis is special-cased: never reorg over it. */
     if (block->height == 0) {
         return store_block_unconditional(block);
+    }
+
+    /* v12: there is one way into the chain, whatever brought the block here
+     * (new tip, re-store with more signatures, fork candidate). */
+    if (mxd_v12_applies(block->height)) {
+        int acc = mxd_accept_block(block, NULL);
+        if (acc == MXD_ACCEPT_STORED || acc == MXD_ACCEPT_DUPLICATE || acc == MXD_ACCEPT_ALTERNATE) {
+            return 0;
+        }
+        MXD_LOG_ERROR("fork_choice", "Block h=%u was not accepted (outcome %d)", block->height, acc);
+        return -1;
     }
 
     /* Check whether a block already exists at this height — if so, this is
@@ -1215,6 +1267,25 @@ static int handle_block_at_existing_height(const mxd_block_t *new_block) {
         return -1;
     }
 
+    /* A pre-v12 hash does not cover the height. A block this node already
+     * holds under this hash at another height is not a fork candidate here,
+     * whatever it would win or lose: it is the same block, offered where it
+     * does not belong. */
+    {
+        mxd_block_t same;
+        memset(&same, 0, sizeof(same));
+        if (mxd_retrieve_block_by_hash(new_block->block_hash, &same) == 0) {
+            int moved = (same.height != new_block->height);
+            mxd_free_block(&same);
+            if (moved) {
+                MXD_LOG_WARN("fork_choice", "Rejecting a block offered at h=%u that this node already holds at another height",
+                             new_block->height);
+                mxd_free_block(&existing);
+                return -1;
+            }
+        }
+    }
+
     int cmp = mxd_compare_forks(&existing, new_block);
     if (cmp <= 0) {
         /* Existing wins (cmp<0) or equal (cmp==0, same hash). Keep existing.
@@ -1223,6 +1294,20 @@ static int handle_block_at_existing_height(const mxd_block_t *new_block) {
         MXD_LOG_INFO("fork_choice",
                      "Fork at h=%u: existing wins (sigs=%u vs %u). Storing loser under hash key only.",
                      new_block->height, existing.validation_count, new_block->validation_count);
+
+        /* A pre-v12 hash does not cover the height. A block already stored
+         * under this hash keeps its record: the same block re-sent with
+         * another height must not rewrite the record of a block of the
+         * chain. */
+        {
+            mxd_block_t same;
+            memset(&same, 0, sizeof(same));
+            if (mxd_retrieve_block_by_hash(new_block->block_hash, &same) == 0) {
+                mxd_free_block(&same);
+                mxd_free_block(&existing);
+                return 0;
+            }
+        }
 
         /* Store under hash key only (no height key, no height advancement,
          * no delta — the loser doesn't get applied to UTXO state). */
@@ -1281,6 +1366,18 @@ static int reorg_to_candidate(const mxd_block_t *candidate) {
         return -1;
     }
 
+    /* This is the pre-v12 reorganization: it demotes blocks with the delta
+     * extracted from their bytes. v12 blocks are undone with their undo
+     * records, through mxd_accept_block, and never by this path: once the
+     * chain has a v12 block, its pre-v12 history is not reorganized. */
+    if (mxd_v12_applies(current_head.height) && current_head.version >= MXD_PROTOCOL_VERSION_12) {
+        MXD_LOG_WARN("fork_choice",
+                     "Refusing to reorganize pre-v12 history (candidate at h=%u) under a chain whose tip h=%u is a v12 block",
+                     candidate->height, current_head.height);
+        mxd_free_block(&current_head);
+        return -1;
+    }
+
     /* Find common ancestor between current head and candidate's parent
      * (candidate hasn't been stored yet, so we walk up via candidate->prev_hash). */
     uint32_t anc_h = 0;
@@ -1303,6 +1400,18 @@ static int reorg_to_candidate(const mxd_block_t *candidate) {
         mxd_free_block(&current_head);
         return -1;
     }
+    /* Reorganization floor: nothing at or below the last checkpoint of the
+     * network is replaced, whatever the candidate carries. */
+    {
+        uint32_t floor_height = 0;
+        if (mxd_last_checkpoint_height(mxd_get_network_type(), &floor_height) && anc_h < floor_height) {
+            MXD_LOG_WARN("fork_choice",
+                         "Refusing reorganization: the candidate at h=%u forks at h=%u, below the checkpoint at h=%u",
+                         candidate->height, anc_h, floor_height);
+            mxd_free_block(&current_head);
+            return -1;
+        }
+    }
     uint32_t depth = current_head.height - anc_h;
     if (depth > MXD_MAX_REORG_DEPTH) {
         /* RISK-2 deep-fork recovery. The depth cap exists to stop a FABRICATED
@@ -1314,10 +1423,13 @@ static int reorg_to_candidate(const mxd_block_t *candidate) {
          * chain is safe to adopt at ANY depth, so trust is bounded by
          * certification, not by depth.
          *
-         * Quorum is computed from the candidate's OWN committed validator_scores
-         * (the set size that block was built against) — self-contained, and more
-         * correct than the local live table on a forked node. If we cannot
-         * establish certification, we fall back to the original refuse (DoS guard
+         * Quorum is computed over the validator set THIS node has committed at
+         * the common ancestor: the committed order of the first height after it,
+         * derived from the ancestor block both chains share. Nothing the
+         * candidate declares about its own validator set is used — whoever
+         * builds the candidate writes those fields — and only signatures of
+         * members of that local set count. If we cannot establish
+         * certification, we fall back to the original refuse (DoS guard
          * intact). With RISK-1 in force there is at most one quorum-certified
          * block per height, so a certified divergent block is unambiguously the
          * winner.
@@ -1326,22 +1438,40 @@ static int reorg_to_candidate(const mxd_block_t *candidate) {
          * NORMAL forward sync re-fill the certified winning chain (the emptied
          * heights are no longer occupied, so bulk-sync's skip-if-exists no longer
          * wedges us). See DESIGN_consensus_safe_by_construction_2026-06-22.md. */
-        uint32_t n_val = candidate->validator_scores_count;
+        uint32_t n_val = 0;
+        uint32_t local_sigs = 0;
+        uint8_t *local_set = malloc((size_t)MXD_MAX_PROPOSER_ORDER * 32);
+        if (local_set &&
+            mxd_compute_proposer_order(anc_h + 1, local_set, MXD_MAX_PROPOSER_ORDER, &n_val) == 0) {
+            for (uint32_t s = 0; candidate->validation_chain && s < candidate->validation_count; s++) {
+                for (uint32_t v = 0; v < n_val; v++) {
+                    if (memcmp(candidate->validation_chain[s].validator_id, local_set + (size_t)v * 32, 32) == 0) {
+                        local_sigs++;
+                        break;
+                    }
+                }
+            }
+        } else {
+            n_val = 0;   /* no committed set known locally: nothing can be certified */
+        }
+        free(local_set);
         uint32_t required = (n_val > 0) ? ((n_val * 2 + 2) / 3) : 0;
+        /* The chain verification below rejects repeated signers, so every
+         * counted signature belongs to a different member of the local set. */
         int certified = (n_val > 0) &&
-                        (candidate->validation_count >= required) &&
+                        (local_sigs >= required) &&
                         (mxd_verify_validation_chain_crypto(candidate) == 0);
         if (!certified) {
             MXD_LOG_ERROR("fork_choice",
-                          "Reorg too deep: depth=%u > MXD_MAX_REORG_DEPTH=%d and candidate at h=%u NOT quorum-certified (sigs=%u, need=%u over N=%u). Refusing.",
+                          "Reorg too deep: depth=%u > MXD_MAX_REORG_DEPTH=%d and candidate at h=%u NOT quorum-certified (sigs=%u, %u of them from the local committed set, need=%u over N=%u). Refusing.",
                           depth, MXD_MAX_REORG_DEPTH, candidate->height,
-                          candidate->validation_count, required, n_val);
+                          candidate->validation_count, local_sigs, required, n_val);
             mxd_free_block(&current_head);
             return -1;
         }
         MXD_LOG_WARN("fork_choice",
-                     "Deep-fork recovery: depth=%u exceeds cap but candidate at h=%u is QUORUM-CERTIFIED (sigs=%u/%u over N=%u); truncating to ancestor h=%u and resyncing the certified chain.",
-                     depth, candidate->height, candidate->validation_count, required, n_val, anc_h);
+                     "Deep-fork recovery: depth=%u exceeds cap but candidate at h=%u is QUORUM-CERTIFIED (sigs=%u/%u over the local committed set N=%u); truncating to ancestor h=%u and resyncing the certified chain.",
+                     depth, candidate->height, local_sigs, required, n_val, anc_h);
         mxd_free_block(&current_head);
         if (mxd_rollback_to_height(anc_h) != 0) {
             MXD_LOG_ERROR("fork_choice", "Deep-fork recovery: rollback to ancestor h=%u FAILED", anc_h);
@@ -1598,6 +1728,25 @@ int mxd_rollback_to_height(uint32_t target_height) {
     uint32_t my_tip = my_height - 1;
     if (target_height >= my_tip) return 0;        /* already at/below target */
 
+    /* Pre-v12 mechanism (per-block deltas): it cannot undo a v12 block, and
+     * it does not go below the last checkpoint. */
+    {
+        mxd_block_t tip_block;
+        memset(&tip_block, 0, sizeof(tip_block));
+        if (mxd_retrieve_block_by_height(my_tip, &tip_block) != 0) return -1;
+        int is_v12_block = (mxd_v12_applies(my_tip) && tip_block.version >= MXD_PROTOCOL_VERSION_12);
+        mxd_free_block(&tip_block);
+        if (is_v12_block) {
+            MXD_LOG_ERROR("fork_choice", "Rollback to h=%u refused: the tip h=%u is a v12 block", target_height, my_tip);
+            return -1;
+        }
+        uint32_t floor_height = 0;
+        if (mxd_last_checkpoint_height(mxd_get_network_type(), &floor_height) && target_height < floor_height) {
+            MXD_LOG_ERROR("fork_choice", "Rollback to h=%u refused: it is below the checkpoint at h=%u", target_height, floor_height);
+            return -1;
+        }
+    }
+
     mxd_block_t head;
     memset(&head, 0, sizeof(head));
     if (mxd_retrieve_block_by_height(my_tip, &head) != 0) {
@@ -1683,6 +1832,85 @@ int mxd_rollback_to_height(uint32_t target_height) {
     MXD_LOG_WARN("fork_choice", "Rollback complete: truncated to h=%u (current_height=%u)",
                  target_height, current_height);
     return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Block records through a state view (protocol v12).
+ *
+ * A v12 block is written together with the state it produces: the caller
+ * puts the block's state changes in a view, adds the block record with the
+ * helpers below and commits once. Either the block and all of its effects
+ * are in the database, or none of them is.
+ * ------------------------------------------------------------------------- */
+
+int mxd_db_view_put_block(mxd_state_view_t *view, const mxd_block_t *block, int with_height_key) {
+    if (!view || !block) return -1;
+
+    uint8_t *data = NULL;
+    size_t data_len = 0;
+    if (serialize_block(block, &data, &data_len) != 0) return -1;
+
+    uint8_t hash_key[11 + 64];
+    size_t hash_key_len;
+    create_block_hash_key(block->block_hash, hash_key, &hash_key_len);
+    int rc = mxd_state_view_put(view, hash_key, hash_key_len, data, data_len);
+
+    if (rc == 0 && with_height_key) {
+        uint8_t height_key[13 + sizeof(uint32_t)];
+        size_t height_key_len;
+        create_block_height_key(block->height, height_key, &height_key_len);
+        rc = mxd_state_view_put(view, height_key, height_key_len, data, data_len);
+    }
+    free(data);
+    return rc;
+}
+
+int mxd_db_view_delete_height_key(mxd_state_view_t *view, uint32_t height) {
+    if (!view) return -1;
+    uint8_t height_key[13 + sizeof(uint32_t)];
+    size_t height_key_len;
+    create_block_height_key(height, height_key, &height_key_len);
+    return mxd_state_view_delete(view, height_key, height_key_len);
+}
+
+int mxd_db_view_commit_with_height(mxd_state_view_t *view, uint32_t new_count) {
+    if (!view || !mxd_get_rocksdb_db()) return -1;
+
+    pthread_mutex_lock(&height_mutex);
+    uint32_t count_be = htonl(new_count);
+    int rc = mxd_state_view_put(view, (const uint8_t *)"current_height", 14,
+                                (const uint8_t *)&count_be, sizeof(count_be));
+    /* latest_stored_height follows the chain in both directions here: after a
+     * reorganization the old, higher blocks are no longer part of it. */
+    uint32_t lsh_be = htonl(new_count);
+    if (rc == 0) {
+        rc = mxd_state_view_put(view, (const uint8_t *)"latest_stored_height", 21,
+                                (const uint8_t *)&lsh_be, sizeof(lsh_be));
+    }
+    /* The batch of a block is durable: a block this node acknowledged, signed
+     * or built on is still there after a power cut. */
+    if (rc == 0) rc = mxd_state_view_commit_durable(view);
+    if (rc == 0) {
+        current_height = new_count;
+        latest_stored_height = new_count;
+    }
+    pthread_mutex_unlock(&height_mutex);
+    return rc;
+}
+
+/* Whether `block` is the block the height index holds at its height, i.e. the
+ * one this node currently counts as part of its chain. A block kept only
+ * under its hash (a fork candidate that lost) is not. */
+int mxd_block_is_canonical(const mxd_block_t *block) {
+    if (!block) return 0;
+    mxd_block_t at_height;
+    memset(&at_height, 0, sizeof(at_height));
+    if (mxd_retrieve_block_by_height(block->height, &at_height) != 0) {
+        return 0;
+    }
+    int same = (memcmp(at_height.block_hash, block->block_hash, 64) == 0);
+    mxd_free_block(&at_height);
+    return same;
 }
 
 int mxd_retrieve_block_by_height(uint32_t height, mxd_block_t *block) {
@@ -2441,6 +2669,16 @@ int mxd_block_exists_at_height(uint32_t height) {
         return 1;
     }
     return 0;
+}
+
+int mxd_genesis_block_stored(void) {
+    uint32_t height = 0;
+    if (mxd_get_blockchain_height(&height) == 0 && height > 0) {
+        return 1;
+    }
+    /* The height pointer can lag behind the stored blocks; block 0 itself is
+     * the authoritative answer. */
+    return mxd_block_exists_at_height(0);
 }
 
 /* ===== RISK-1 (A): per-height equivocation vote book =====

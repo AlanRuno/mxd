@@ -235,7 +235,64 @@ int mxd_verify_tx_input(const mxd_transaction_t *tx, uint32_t input_index) {
                         tx_hash, 64, input->public_key);
 }
 
+// Inputs of a transaction checked against a UTXO source: every referenced
+// output exists, is unspent and belongs to the address the input's public
+// key derives to. Fills the cached input amounts from the source (the wire
+// format does not carry them).
+static int validate_inputs_against(const mxd_transaction_t *tx, mxd_utxo_lookup_fn lookup, void *ctx) {
+  for (uint32_t i = 0; i < tx->input_count; i++) {
+    const mxd_tx_input_t *input = &tx->inputs[i];
+    int spent = 0;
+    mxd_amount_t amount = 0;
+    uint8_t owner[32];
+    if (lookup(ctx, input->prev_tx_hash, input->output_index, owner, &amount, &spent) != 0) {
+      MXD_LOG_WARN("transaction", "UTXO not found for input %u (index=%u)", i, input->output_index);
+      return -1;
+    }
+
+    if (spent) {
+      MXD_LOG_ERROR("transaction", "UTXO of input %u is already spent", i);
+      return -1;
+    }
+    uint8_t input_addr[MXD_ADDR32_LEN];
+    if (mxd_derive_address(input->algo_id, input->public_key, input->public_key_length, input_addr) != 0 ||
+        memcmp(owner, input_addr, 32) != 0) {
+      MXD_LOG_ERROR("transaction", "UTXO owner address mismatch on input %u", i);
+      return -1;
+    }
+    if (input->amount == 0) {
+      ((mxd_tx_input_t *)input)->amount = amount;
+    } else if (input->amount != amount) {
+      MXD_LOG_ERROR("transaction", "UTXO amount mismatch for input %u", i);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int utxo_lookup_database(void *ctx, const uint8_t tx_hash[64], uint32_t output_index,
+                                uint8_t owner[32], mxd_amount_t *amount, int *is_spent) {
+  (void)ctx;
+  mxd_utxo_t utxo;
+  memset(&utxo, 0, sizeof(utxo));
+  if (mxd_get_utxo(tx_hash, output_index, &utxo) != 0) {
+    return -1;
+  }
+  memcpy(owner, utxo.owner_key, 32);
+  *amount = utxo.amount;
+  *is_spent = utxo.is_spent ? 1 : 0;
+  mxd_free_utxo(&utxo);
+  return 0;
+}
+
 int mxd_validate_transaction(const mxd_transaction_t *tx) {
+  return mxd_validate_transaction_against(tx, utxo_lookup_database, NULL);
+}
+
+int mxd_validate_transaction_against(const mxd_transaction_t *tx, mxd_utxo_lookup_fn lookup, void *lookup_ctx) {
+  if (!lookup) {
+    return -1;
+  }
   MXD_LOG_DEBUG("transaction", "Transaction validation - initialized: %d", validation_initialized);
   if (!validation_initialized || !tx || tx->version != 2 ||
       (tx->input_count == 0 && !tx->is_coinbase) ||
@@ -266,17 +323,32 @@ int mxd_validate_transaction(const mxd_transaction_t *tx) {
       }
     }
 
+    // The signature verifier reads a whole public key of the declared
+    // algorithm's size, so the key buffer of every input must be exactly
+    // that long before anything is verified with it.
+    for (uint32_t i = 0; i < tx->input_count; i++) {
+      size_t key_len = mxd_sig_pubkey_len(tx->inputs[i].algo_id);
+      if (key_len == 0 || !tx->inputs[i].public_key ||
+          tx->inputs[i].public_key_length != key_len) {
+        MXD_LOG_ERROR("transaction", "Input %u: public key length %u does not match algorithm %u",
+                      i, tx->inputs[i].public_key_length, tx->inputs[i].algo_id);
+        return -1;
+      }
+    }
+
+    // Verify transaction inputs against UTXO database. Done before the
+    // signatures: these are a few lookups, and a transaction naming outputs
+    // it cannot spend should not cost a signature verification per input.
+    if (validate_inputs_against(tx, lookup, lookup_ctx) != 0) {
+      MXD_LOG_ERROR("transaction", "Transaction validation failed: UTXO verification failed");
+      return -1;
+    }
+
     for (uint32_t i = 0; i < tx->input_count; i++) {
       if (mxd_verify_tx_input(tx, i) != 0) {
         MXD_LOG_ERROR("transaction", "Invalid signature on input %u", i);
         return -1;
       }
-    }
-
-    // Verify transaction inputs against UTXO database
-    if (mxd_validate_transaction_inputs(tx) != 0) {
-      MXD_LOG_ERROR("transaction", "Transaction validation failed: UTXO verification failed");
-      return -1;
     }
   }
 
@@ -874,39 +946,34 @@ static void free_onchain_oracle_set(mxd_oracle_pubkey_entry_t *set, uint32_t cou
   free(set);
 }
 
-int mxd_verify_bridge_oracle_signature(const mxd_bridge_payload_t *payload) {
+int mxd_verify_bridge_attestations(const mxd_bridge_payload_t *payload,
+                                   const mxd_oracle_pubkey_entry_t *onchain_oracles,
+                                   uint32_t onchain_oracle_count, uint32_t onchain_threshold,
+                                   int allow_config_set) {
   if (!payload) {
     MXD_LOG_ERROR("transaction", "Bridge oracle verification: NULL payload");
     return -1;
   }
 
-  mxd_config_t *cfg = mxd_get_config();
+  // The authorized oracle set and its K-of-N threshold are the caller's:
+  // the on-chain set (admin:oracle_set, written by UPDATE_ORACLE_SET) as the
+  // caller read it. Only when the caller allows it, and no on-chain set was
+  // given, the node configuration stands in (bootstrap of a chain that has
+  // not recorded a set yet). Protocol v12 block validation never allows it:
+  // a rule that reads the node configuration is not a consensus rule.
+  mxd_config_t *cfg = allow_config_set ? mxd_get_config() : NULL;
 
   int result = -1;
-
-  // Load the authorized oracle pubkey set. Prefer on-chain (written by
-  // UPDATE_ORACLE_SET admin tx, survives data-dir wipes) and fall back to
-  // the config-based list if no on-chain set exists yet. This is the
-  // bootstrap compatibility path: until an UPDATE_ORACLE_SET admin tx
-  // lands, nodes use their config oracle list as before.
-  //
-  // K-of-N threshold lookup follows the same precedence: on-chain
-  // (admin:oracle_set), then config (bridge_min_oracle_signatures). Both
-  // sources must agree across all validators or block validation diverges,
-  // so config defaults should be kept identical on every node.
-  mxd_oracle_pubkey_entry_t *onchain_oracles = NULL;
-  uint32_t onchain_oracle_count = 0;
-  uint32_t onchain_threshold = 0;
-  (void)mxd_load_onchain_oracle_set(&onchain_oracles, &onchain_oracle_count,
-                                     &onchain_threshold);
-  // (non-fatal if not found — we'll just check config)
 
   uint32_t min_required;
   if (onchain_oracles && onchain_oracle_count > 0 && onchain_threshold > 0) {
     min_required = onchain_threshold;
-  } else {
+  } else if (allow_config_set) {
     min_required = (cfg) ? cfg->http.bridge_min_oracle_signatures : 1;
     if (min_required == 0) min_required = 1;
+  } else {
+    MXD_LOG_ERROR("transaction", "Bridge oracle verification: no oracle set recorded on chain");
+    return -1;
   }
 
   // Reconstruct the v7 canonical 220-byte signed message (MXD-API-01 §6).
@@ -1061,6 +1128,20 @@ int mxd_verify_bridge_oracle_signature(const mxd_bridge_payload_t *payload) {
                 "(legacy single-oracle path is disabled — submitter must send oracles array)");
 
 cleanup:
+  return result;
+}
+
+// Verify the oracle attestations of a bridge payload against the oracle set
+// this node has in its database (on-chain set first, configuration as the
+// bootstrap fallback). Used on submission and by the pre-v12 block path.
+int mxd_verify_bridge_oracle_signature(const mxd_bridge_payload_t *payload) {
+  mxd_oracle_pubkey_entry_t *onchain_oracles = NULL;
+  uint32_t onchain_oracle_count = 0;
+  uint32_t onchain_threshold = 0;
+  (void)mxd_load_onchain_oracle_set(&onchain_oracles, &onchain_oracle_count,
+                                     &onchain_threshold);
+  int result = mxd_verify_bridge_attestations(payload, onchain_oracles, onchain_oracle_count,
+                                              onchain_threshold, 1);
   free_onchain_oracle_set(onchain_oracles, onchain_oracle_count);
   return result;
 }
@@ -1740,6 +1821,8 @@ int mxd_get_chain_id(uint8_t chain_id[32]) {
   // Chain ID = SHA-512(genesis_block_hash)[0..31]
   uint8_t full[64];
   int ret = mxd_sha512(genesis.block_hash, 64, full);
+  // Only the hash is needed; the block's arrays were allocated by the lookup
+  mxd_free_block(&genesis);
   if (ret != 0) return ret;
   memcpy(chain_id, full, 32);
   return 0;
@@ -1782,8 +1865,12 @@ int mxd_calculate_tx_hash_v3(const mxd_transaction_v3_t *tx, uint8_t hash[64]) {
     for (uint32_t i = 0; i < bp->oracle_count && i < MXD_MAX_BRIDGE_ORACLE_SIGS; i++) {
       buffer_size += 1 + 2 + bp->oracles[i].pubkey_length + 2 + bp->oracles[i].sig_length;
     }
-    // Legacy oracle fields
-    buffer_size += 1 + 2 + bp->oracle_pubkey_length + 2 + bp->oracle_sig_length;
+    // Legacy oracle fields. Each variable part is counted only when the
+    // writer below emits it: the identifier is the hash of exactly the bytes
+    // written, never of a length field's worth of unwritten buffer.
+    buffer_size += 1 + 2 + 2;
+    if (bp->oracle_pubkey && bp->oracle_pubkey_length > 0) buffer_size += bp->oracle_pubkey_length;
+    if (bp->oracle_signature && bp->oracle_sig_length > 0) buffer_size += bp->oracle_sig_length;
   } else if (tx->type == MXD_TX_TYPE_ADMIN_AUTHORIZE_BRIDGE ||
              tx->type == MXD_TX_TYPE_ADMIN_REVOKE_BRIDGE ||
              tx->type == MXD_TX_TYPE_ADMIN_UPDATE_ORACLE_SET) {
@@ -1806,7 +1893,9 @@ int mxd_calculate_tx_hash_v3(const mxd_transaction_v3_t *tx, uint8_t hash[64]) {
     }
   }
 
-  uint8_t *buffer = malloc(buffer_size);
+  // Zero-filled: whatever a writer below skips is hashed as zeros on every
+  // node, not as whatever the allocator handed out.
+  uint8_t *buffer = calloc(1, buffer_size);
   if (!buffer) {
     return -1;
   }
@@ -2231,7 +2320,9 @@ fail:
 // admin:oracle_set if populated (written by a prior UPDATE_ORACLE_SET),
 // falling back to config.http.bridge_oracle_pubkeys. This mirrors the
 // lookup used in mxd_verify_bridge_oracle_signature for bridge mints.
-static int admin_tx_check_structure_and_sigs(const mxd_transaction_v3_t *tx) {
+int mxd_admin_tx_check_with_set(const mxd_transaction_v3_t *tx,
+                                const mxd_oracle_pubkey_entry_t *onchain_oracles,
+                                uint32_t onchain_oracle_count, int allow_config_set) {
   if (!tx || tx->version != 3) return -1;
   if (tx->type != MXD_TX_TYPE_ADMIN_AUTHORIZE_BRIDGE &&
       tx->type != MXD_TX_TYPE_ADMIN_REVOKE_BRIDGE &&
@@ -2277,10 +2368,7 @@ static int admin_tx_check_structure_and_sigs(const mxd_transaction_v3_t *tx) {
   // config. Free via free_onchain_oracle_set on all exits. Admin tx quorum
   // (3-of-5 from MXD_ADMIN_MIN_ORACLE_SIGS) is independent of the bridge-mint
   // K-of-N threshold, so we don't read out_threshold here.
-  mxd_oracle_pubkey_entry_t *onchain_oracles = NULL;
-  uint32_t onchain_oracle_count = 0;
-  (void)mxd_load_onchain_oracle_set(&onchain_oracles, &onchain_oracle_count, NULL);
-  mxd_config_t *cfg = mxd_get_config();
+  mxd_config_t *cfg = allow_config_set ? mxd_get_config() : NULL;
 
   int result = -1;
   uint32_t valid_sigs = 0;
@@ -2348,6 +2436,16 @@ static int admin_tx_check_structure_and_sigs(const mxd_transaction_v3_t *tx) {
   result = 0;
 
 done:
+  return result;
+}
+
+// Structure + quorum against the oracle set this node has in its database
+// (on-chain set first, configuration as the bootstrap fallback).
+static int admin_tx_check_structure_and_sigs(const mxd_transaction_v3_t *tx) {
+  mxd_oracle_pubkey_entry_t *onchain_oracles = NULL;
+  uint32_t onchain_oracle_count = 0;
+  (void)mxd_load_onchain_oracle_set(&onchain_oracles, &onchain_oracle_count, NULL);
+  int result = mxd_admin_tx_check_with_set(tx, onchain_oracles, onchain_oracle_count, 1);
   free_onchain_oracle_set(onchain_oracles, onchain_oracle_count);
   return result;
 }
@@ -2395,6 +2493,44 @@ int mxd_validate_admin_tx_consensus_only(const mxd_transaction_v3_t *tx) {
   return admin_tx_check_structure_and_sigs(tx);
 }
 
+// Stored form of the oracle set (value of admin:oracle_set):
+//   oracle_count(u32 BE) | per oracle: algo_id(u8) pubkey_len(u16 BE) pubkey | threshold(u32 BE)
+int mxd_admin_oracle_set_value(const mxd_admin_payload_t *admin, uint8_t **out_val, size_t *out_len) {
+  if (!admin || !out_val || !out_len) return -1;
+  size_t size = 4; // oracle_count
+  for (uint32_t i = 0; i < admin->oracle_set_count; i++) {
+    size += 1 + 2 + admin->oracle_set[i].pubkey_length;
+  }
+  size += 4; // threshold
+  uint8_t *val = malloc(size);
+  if (!val) return -1;
+  uint8_t *p = val;
+  mxd_write_u32_be(&p, admin->oracle_set_count);
+  for (uint32_t i = 0; i < admin->oracle_set_count; i++) {
+    mxd_write_u8(&p, admin->oracle_set[i].algo_id);
+    mxd_write_u16_be(&p, admin->oracle_set[i].pubkey_length);
+    mxd_write_bytes(&p, admin->oracle_set[i].pubkey,
+                    admin->oracle_set[i].pubkey_length);
+  }
+  mxd_write_u32_be(&p, admin->oracle_set_threshold);
+  *out_val = val;
+  *out_len = size;
+  return 0;
+}
+
+// Replay key of one admin signer: "admin_nonce:" | sha256(pubkey) | nonce(u64 BE).
+int mxd_admin_nonce_key(const mxd_oracle_attestation_t *sig, uint64_t nonce,
+                        uint8_t key[MXD_ADMIN_NONCE_KEY_LEN]) {
+  if (!sig || !sig->pubkey || !key) return -1;
+  uint8_t pk_hash[32];
+  if (mxd_sha256(sig->pubkey, sig->pubkey_length, pk_hash) != 0) return -1;
+  memcpy(key, "admin_nonce:", 12);
+  memcpy(key + 12, pk_hash, 32);
+  uint64_t nonce_be = mxd_htonll(nonce);
+  memcpy(key + 44, &nonce_be, 8);
+  return 0;
+}
+
 int mxd_apply_admin_tx(const mxd_transaction_v3_t *tx) {
   if (!tx || !tx->payload.admin) return -1;
   const mxd_admin_payload_t *admin = tx->payload.admin;
@@ -2426,22 +2562,9 @@ int mxd_apply_admin_tx(const mxd_transaction_v3_t *tx) {
     // Serialize the oracle list into the same canonical on-wire format
     // so mxd_load_onchain_oracle_set can re-read it. K-of-N threshold (u32 BE)
     // is appended after the entries.
-    size_t size = 4; // oracle_count
-    for (uint32_t i = 0; i < admin->oracle_set_count; i++) {
-      size += 1 + 2 + admin->oracle_set[i].pubkey_length;
-    }
-    size += 4; // threshold
-    uint8_t *val = malloc(size);
-    if (!val) return -1;
-    uint8_t *p = val;
-    mxd_write_u32_be(&p, admin->oracle_set_count);
-    for (uint32_t i = 0; i < admin->oracle_set_count; i++) {
-      mxd_write_u8(&p, admin->oracle_set[i].algo_id);
-      mxd_write_u16_be(&p, admin->oracle_set[i].pubkey_length);
-      mxd_write_bytes(&p, admin->oracle_set[i].pubkey,
-                      admin->oracle_set[i].pubkey_length);
-    }
-    mxd_write_u32_be(&p, admin->oracle_set_threshold);
+    size_t size = 0;
+    uint8_t *val = NULL;
+    if (mxd_admin_oracle_set_value(admin, &val, &size) != 0) return -1;
     rocksdb_put(db, wo, "admin:oracle_set", 16, (const char *)val, size, &err);
     free(val);
     if (err) { MXD_LOG_ERROR("admin", "oracle_set write: %s", err); free(err); return -1; }
@@ -2454,15 +2577,9 @@ int mxd_apply_admin_tx(const mxd_transaction_v3_t *tx) {
 
   // Mark each signer's nonce as used.
   for (uint32_t i = 0; i < admin->sig_count; i++) {
-    uint8_t pk_hash[32];
-    if (mxd_sha256(admin->sigs[i].pubkey, admin->sigs[i].pubkey_length,
-                   pk_hash) != 0) continue;
-    uint8_t key[52];
-    memcpy(key, "admin_nonce:", 12);
-    memcpy(key + 12, pk_hash, 32);
-    uint64_t nonce_be = mxd_htonll(admin->nonce);
-    memcpy(key + 44, &nonce_be, 8);
-    rocksdb_put(db, wo, (const char *)key, 52, "1", 1, &err);
+    uint8_t key[MXD_ADMIN_NONCE_KEY_LEN];
+    if (mxd_admin_nonce_key(&admin->sigs[i], admin->nonce, key) != 0) continue;
+    rocksdb_put(db, wo, (const char *)key, MXD_ADMIN_NONCE_KEY_LEN, "1", 1, &err);
     if (err) {
       MXD_LOG_ERROR("admin", "nonce mark: %s", err);
       free(err);
@@ -2492,15 +2609,27 @@ int mxd_load_onchain_oracle_set(mxd_oracle_pubkey_entry_t **out_set,
   rocksdb_readoptions_destroy(ro);
   if (err) { free(err); return -1; }
   if (!val) return -1;
-  if (vl < 4) { free(val); return -1; }
+  int rc = mxd_parse_oracle_set((const uint8_t *)val, vl, out_set, out_count, out_threshold);
+  free(val);
+  return rc;
+}
 
-  const uint8_t *p = (const uint8_t *)val;
+// Parse the stored form of the oracle set (see mxd_admin_oracle_set_value).
+int mxd_parse_oracle_set(const uint8_t *val, size_t vl,
+                         mxd_oracle_pubkey_entry_t **out_set,
+                         uint32_t *out_count, uint32_t *out_threshold) {
+  if (!val || !out_set || !out_count) return -1;
+  *out_set = NULL; *out_count = 0;
+  if (out_threshold) *out_threshold = 0;
+  if (vl < 4) return -1;
+
+  const uint8_t *p = val;
   const uint8_t *end = p + vl;
   uint32_t count = mxd_read_u32_be(&p);
-  if (count == 0 || count > MXD_MAX_ADMIN_ORACLE_PUBKEYS) { free(val); return -1; }
+  if (count == 0 || count > MXD_MAX_ADMIN_ORACLE_PUBKEYS) return -1;
 
   mxd_oracle_pubkey_entry_t *set = calloc(count, sizeof(*set));
-  if (!set) { free(val); return -1; }
+  if (!set) return -1;
 
   for (uint32_t i = 0; i < count; i++) {
     if (p + 3 > end) goto bad;
@@ -2521,7 +2650,6 @@ int mxd_load_onchain_oracle_set(mxd_oracle_pubkey_entry_t **out_set,
   uint32_t threshold = mxd_read_u32_be(&p);
   if (threshold == 0 || threshold > count) goto bad;
 
-  free(val);
   *out_set = set;
   *out_count = count;
   if (out_threshold) *out_threshold = threshold;
@@ -2532,8 +2660,11 @@ bad:
     if (set[i].pubkey) free(set[i].pubkey);
   }
   free(set);
-  free(val);
   return -1;
+}
+
+void mxd_free_oracle_set(mxd_oracle_pubkey_entry_t *set, uint32_t count) {
+  free_onchain_oracle_set(set, count);
 }
 
 // Free v3 transaction resources
@@ -2828,7 +2959,7 @@ int mxd_deserialize_transaction_v3_from_block(const uint8_t *data, size_t data_l
       if (b->oracles[i].pubkey_length > MXD_PUBKEY_MAX_LEN || ptr + b->oracles[i].pubkey_length + 2 > end)
         goto fail;
 
-      b->oracles[i].pubkey = malloc(b->oracles[i].pubkey_length);
+      b->oracles[i].pubkey = malloc(b->oracles[i].pubkey_length ? b->oracles[i].pubkey_length : 1);
       if (!b->oracles[i].pubkey) goto fail;
       mxd_read_bytes(&ptr, b->oracles[i].pubkey, b->oracles[i].pubkey_length);
 
@@ -2867,9 +2998,15 @@ int mxd_deserialize_transaction_v3_from_block(const uint8_t *data, size_t data_l
       if (!b->oracle_signature) goto fail;
       mxd_read_bytes(&ptr, b->oracle_signature, b->oracle_sig_length);
     } else {
-      // No legacy oracle — read past sig_length field
+      // No legacy oracle — read past sig_length field. A signature length
+      // without a key announces bytes the encoding does not carry.
       if (ptr + 2 > end) goto fail;
       b->oracle_sig_length = mxd_read_u16_be(&ptr);
+      if (b->oracle_sig_length != 0) {
+        MXD_LOG_ERROR("transaction", "v3 deser: legacy oracle signature length %u without a key",
+                      b->oracle_sig_length);
+        goto fail;
+      }
     }
   } else if (tx->type == MXD_TX_TYPE_ADMIN_AUTHORIZE_BRIDGE ||
              tx->type == MXD_TX_TYPE_ADMIN_REVOKE_BRIDGE ||
@@ -3166,6 +3303,48 @@ int mxd_dequeue_bridge_mints(mxd_transaction_v3_t *out, size_t max_count, size_t
 
   pthread_mutex_unlock(&pending_bridge_mutex);
   return 0;
+}
+
+// Remove from the pending queue the entries that are the same action as
+// `tx`, by the keys the queue deduplicates on: (type, nonce) for an admin
+// transaction, the identifier or the source transaction for a bridge mint.
+// Called when a block that carries `tx` is stored, so that a mint one
+// validator included does not stay queued on the others. Returns how many
+// entries were removed.
+size_t mxd_pending_bridge_remove(const mxd_transaction_v3_t *tx) {
+  if (!tx) return 0;
+  int is_admin = (tx->type == MXD_TX_TYPE_ADMIN_AUTHORIZE_BRIDGE ||
+                  tx->type == MXD_TX_TYPE_ADMIN_REVOKE_BRIDGE ||
+                  tx->type == MXD_TX_TYPE_ADMIN_UPDATE_ORACLE_SET);
+  size_t removed = 0;
+
+  pthread_mutex_lock(&pending_bridge_mutex);
+  size_t kept = 0;
+  for (size_t i = 0; i < pending_bridge_count; i++) {
+    mxd_transaction_v3_t *q = &pending_bridge_txs[i];
+    int same = 0;
+    if (is_admin) {
+      same = (q->type == tx->type && q->payload.admin && tx->payload.admin &&
+              q->payload.admin->nonce == tx->payload.admin->nonce);
+    } else if (q->type == tx->type) {
+      same = (memcmp(q->tx_hash, tx->tx_hash, 64) == 0) ||
+             (tx->type == MXD_TX_TYPE_BRIDGE_MINT && q->payload.bridge && tx->payload.bridge &&
+              memcmp(q->payload.bridge->source_tx_hash, tx->payload.bridge->source_tx_hash, 32) == 0);
+    }
+    if (same) {
+      mxd_free_transaction_v3(q);
+      removed++;
+    } else {
+      if (kept != i) pending_bridge_txs[kept] = *q;
+      kept++;
+    }
+  }
+  if (removed > 0) {
+    memset(&pending_bridge_txs[kept], 0, sizeof(mxd_transaction_v3_t) * removed);
+    pending_bridge_count = kept;
+  }
+  pthread_mutex_unlock(&pending_bridge_mutex);
+  return removed;
 }
 
 size_t mxd_pending_bridge_count(void) {

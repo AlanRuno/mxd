@@ -201,6 +201,18 @@ int mxd_calculate_tx_hash(const mxd_transaction_t *tx, uint8_t hash[64]);
 // Validate entire transaction
 int mxd_validate_transaction(const mxd_transaction_t *tx);
 
+// The same validation with the UTXO set read through `lookup` instead of the
+// database: the callback returns 0 and fills owner, amount and is_spent when
+// the output exists (spent or not), non-zero when it does not.
+// mxd_validate_transaction is this function over the database. Protocol v12
+// validates the transactions of a block with it over the block's state view,
+// so admission (HTTP, P2P), the proposer and block acceptance apply one rule
+// set.
+typedef int (*mxd_utxo_lookup_fn)(void *ctx, const uint8_t tx_hash[64], uint32_t output_index,
+                                  uint8_t owner[32], mxd_amount_t *amount, int *is_spent);
+int mxd_validate_transaction_against(const mxd_transaction_t *tx, mxd_utxo_lookup_fn lookup,
+                                     void *lookup_ctx);
+
 // Validate transaction inputs against UTXO database
 int mxd_validate_transaction_inputs(const mxd_transaction_t *tx);
 
@@ -322,6 +334,34 @@ int mxd_load_onchain_oracle_set(mxd_oracle_pubkey_entry_t **out_set,
                                  uint32_t *out_count,
                                  uint32_t *out_threshold);
 
+// The pieces of the bridge and admin checks with the oracle set passed in,
+// for callers that read the state from somewhere other than the database
+// (protocol v12 block validation reads it from the block's state view).
+//
+// mxd_parse_oracle_set / mxd_admin_oracle_set_value: the stored form of the
+// set (value of admin:oracle_set) to entries and back. Free with
+// mxd_free_oracle_set.
+// mxd_verify_bridge_attestations: K valid attestations from distinct members
+// of `set`. With allow_config_set and no set given, the node configuration
+// stands in (bootstrap); with allow_config_set == 0 and no set, it fails.
+// mxd_admin_tx_check_with_set: admin structure + MXD_ADMIN_MIN_ORACLE_SIGS
+// valid signatures from members of `set` (same fallback rule).
+// mxd_admin_nonce_key: replay key of one admin signer.
+#define MXD_ADMIN_NONCE_KEY_LEN 52
+int mxd_parse_oracle_set(const uint8_t *val, size_t val_len,
+                         mxd_oracle_pubkey_entry_t **out_set,
+                         uint32_t *out_count, uint32_t *out_threshold);
+void mxd_free_oracle_set(mxd_oracle_pubkey_entry_t *set, uint32_t count);
+int mxd_admin_oracle_set_value(const mxd_admin_payload_t *admin, uint8_t **out_val, size_t *out_len);
+int mxd_verify_bridge_attestations(const mxd_bridge_payload_t *payload,
+                                   const mxd_oracle_pubkey_entry_t *set, uint32_t set_count,
+                                   uint32_t threshold, int allow_config_set);
+int mxd_admin_tx_check_with_set(const mxd_transaction_v3_t *tx,
+                                const mxd_oracle_pubkey_entry_t *set, uint32_t set_count,
+                                int allow_config_set);
+int mxd_admin_nonce_key(const mxd_oracle_attestation_t *sig, uint64_t nonce,
+                        uint8_t key[MXD_ADMIN_NONCE_KEY_LEN]);
+
 // Queue an admin transaction for inclusion in a future block. Uses the
 // same pending queue as bridge mints; block proposer dequeues and includes
 // them alongside other v3 txs.
@@ -392,6 +432,11 @@ int mxd_dequeue_bridge_mints(mxd_transaction_v3_t *out, size_t max_count, size_t
 
 // Get number of pending bridge mints
 size_t mxd_pending_bridge_count(void);
+
+// Remove from the pending queue the entries that are the same action as `tx`
+// ((type, nonce) for an admin transaction; identifier or source transaction
+// for a bridge mint). Returns how many were removed.
+size_t mxd_pending_bridge_remove(const mxd_transaction_v3_t *tx);
 
 #ifdef __cplusplus
 }

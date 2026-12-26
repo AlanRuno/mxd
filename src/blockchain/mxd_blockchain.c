@@ -120,6 +120,13 @@ int mxd_calculate_block_hash(const mxd_block_t *block, uint8_t hash[64]) {
   if (block->version >= 11) {
     header_size += 32; // proposer_id (addr32) — v11 binds the proposer into the hash
   }
+  uint8_t membership_root[64];
+  if (block->version >= 12) {
+    header_size += 4 + 64; // height + membership_root — v12 binds both into the hash
+    if (mxd_calculate_membership_root(block, membership_root) != 0) {
+      return -1;
+    }
+  }
 
   uint8_t *header = malloc(header_size);
   if (!header) {
@@ -167,6 +174,20 @@ int mxd_calculate_block_hash(const mxd_block_t *block, uint8_t hash[64]) {
   if (block->version >= 11) {
     memcpy(header + offset, block->proposer_id, 32);
     offset += 32;
+  }
+
+  // v12: the height and the validator JOIN/EVICT entries are part of the block
+  // identity. Neither was covered before, and the validators sign only the
+  // hash: a peer relaying a signed block could append a JOIN signed by its own
+  // key (a JOIN is signed by the joiner) or an EVICT against a validator, and
+  // every receiver changed its validator set while hash and signatures still
+  // verified.
+  if (block->version >= 12) {
+    uint32_t height_be = htonl(block->height);
+    memcpy(header + offset, &height_be, sizeof(uint32_t));
+    offset += sizeof(uint32_t);
+    memcpy(header + offset, membership_root, 64);
+    offset += 64;
   }
 
   uint64_t timestamp_be = mxd_htonll(block->timestamp);
@@ -232,33 +253,27 @@ static int compare_scored_validators(const void *a, const void *b) {
 // !!! mxd_validate_block_proposer() — the proposer DECISION (this, via
 // !!! mxd_is_proposer_for_height) and ACCEPTANCE (mxd_validate_block_proposer)
 // !!! must agree. If you change one, change both.
-int mxd_compute_proposer_order(uint32_t height, uint8_t *out_order,
-                               uint32_t max, uint32_t *out_count) {
-  if (!out_order || !out_count || max == 0 || height == 0) {
-    return -1;
-  }
-
-  mxd_block_t prev_block;
-  memset(&prev_block, 0, sizeof(prev_block));
-  if (mxd_retrieve_block_by_height(height - 1, &prev_block) != 0) {
-    return -1;
-  }
-
+// Committed order from the validator_scores a block carries: ranked by the
+// chain_score formula (descending, address tiebreak). Returns 0 and fills
+// out_order/out_count, or -1 when the block commits no scores or they do not
+// fit. Shared by the by-height lookup below and by the v12 path, which names
+// the parent explicitly.
+static int proposer_order_from_scores(const mxd_block_t *prev_block, uint8_t *out_order,
+                                      uint32_t max, uint32_t *out_count) {
   int rc = -1;
-
-  if (prev_block.validator_scores_count > 0 && prev_block.validator_scores) {
-    uint32_t count = prev_block.validator_scores_count;
+  if (prev_block->validator_scores_count > 0 && prev_block->validator_scores) {
+    uint32_t count = prev_block->validator_scores_count;
     if (count <= max) {
       scored_validator_t *sorted = malloc((size_t)count * sizeof(scored_validator_t));
       if (sorted) {
         uint64_t total_stake = 0;
         for (uint32_t i = 0; i < count; i++) {
-          total_stake += prev_block.validator_scores[i].stake_amount;
+          total_stake += prev_block->validator_scores[i].stake_amount;
         }
         if (total_stake == 0) total_stake = 1;
 
         for (uint32_t i = 0; i < count; i++) {
-          const mxd_validator_score_entry_t *e = &prev_block.validator_scores[i];
+          const mxd_validator_score_entry_t *e = &prev_block->validator_scores[i];
           memcpy(sorted[i].address, e->validator_address, 32);
 
           uint64_t bsj = e->blocks_since_joined > 0 ? e->blocks_since_joined : 1;
@@ -299,6 +314,38 @@ int mxd_compute_proposer_order(uint32_t height, uint8_t *out_order,
         rc = 0;
       }
     }
+  }
+  return rc;
+}
+
+// v12: the committed order a block must be checked against is the one its
+// own parent commits, whichever block the height index holds at height-1 (a
+// fork candidate's parent need not be the indexed block). A parent that
+// commits no scores yields no order: the caller rejects.
+int mxd_compute_proposer_order_from_parent(const mxd_block_t *parent, uint8_t *out_order,
+                                           uint32_t max, uint32_t *out_count) {
+  if (!parent || !out_order || !out_count || max == 0) {
+    return -1;
+  }
+  return proposer_order_from_scores(parent, out_order, max, out_count);
+}
+
+int mxd_compute_proposer_order(uint32_t height, uint8_t *out_order,
+                               uint32_t max, uint32_t *out_count) {
+  if (!out_order || !out_count || max == 0 || height == 0) {
+    return -1;
+  }
+
+  mxd_block_t prev_block;
+  memset(&prev_block, 0, sizeof(prev_block));
+  if (mxd_retrieve_block_by_height(height - 1, &prev_block) != 0) {
+    return -1;
+  }
+
+  int rc = -1;
+
+  if (prev_block.validator_scores_count > 0 && prev_block.validator_scores) {
+    rc = proposer_order_from_scores(&prev_block, out_order, max, out_count);
   } else {
     // Pre-v4 / no committed scores: raw membership insertion order of block N-1
     // (genesis fallback when N-1 carries none) — mirrors the pre-v4 branch of
@@ -708,29 +755,113 @@ int mxd_calculate_validator_scores_root(const mxd_block_t *block, uint8_t root[6
   return result;
 }
 
-// Freeze transaction set and calculate final merkle root
-// MINOR FIX: Document block closing time enforcement
-// NOTE: Blocks should close after 5 seconds if they contain transactions.
-// This enforcement is currently handled at the node/application level rather than
-// in this library function. The 5-second timeout should be implemented in the
-// block proposal and validation logic in the node application.
-int mxd_freeze_transaction_set(mxd_block_t *block) {
-  if (!block) {
+// Merkle root over the block's transaction entries: zero for an empty block,
+// the SHA-512 of the entry for a single transaction, otherwise a binary tree
+// of SHA-512 leaf hashes where an odd node is paired with itself. Pure
+// function of the entries, shared by the proposer (freeze) and by every
+// receiver that recomputes it.
+// Transaction root of a v12 block.
+//
+//   leaf_i = SHA-512( 0x00 || transaction_i )
+//   node   = SHA-512( 0x01 || left || right )      (an odd node is paired with itself)
+//   root   = SHA-512( "MXD-TXROOT-V1\0" || count(4, big-endian) || top )
+//
+// where top is the top of the tree, the only leaf when there is one
+// transaction, and 64 zero bytes when there is none. A transaction and an
+// inner node are hashed under different prefixes and the number of
+// transactions is part of the root, so two different lists cannot share a
+// root: not by folding two transactions into one 128-byte entry, and not by
+// repeating the tail of the list, which the construction used up to v11
+// allows (and keeps, for the blocks that were produced under it).
+#define MXD_TXROOT_TAG "MXD-TXROOT-V1"
+#define MXD_TXROOT_TAG_LEN 14   /* includes the trailing NUL */
+
+static int transaction_root_v12(const mxd_block_t *block, uint8_t root[64]) {
+  uint32_t count = block->transaction_count;
+  uint8_t top[64];
+  memset(top, 0, sizeof(top));
+
+  if (count > 0) {
+    uint8_t *level = malloc((size_t)count * 64);
+    if (!level) {
+      return -1;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+      size_t len = block->transactions[i].length;
+      uint8_t *leaf = malloc(len + 1);
+      if (!leaf) {
+        free(level);
+        return -1;
+      }
+      leaf[0] = 0x00;
+      memcpy(leaf + 1, block->transactions[i].data, len);
+      int rc = mxd_sha512(leaf, len + 1, level + (size_t)i * 64);
+      free(leaf);
+      if (rc != 0) {
+        free(level);
+        return -1;
+      }
+    }
+    uint32_t size = count;
+    while (size > 1) {
+      uint32_t next = (size + 1) / 2;
+      for (uint32_t i = 0; i < next; i++) {
+        uint32_t left = 2 * i;
+        uint32_t right = (left + 1 < size) ? left + 1 : left;
+        uint8_t pair[1 + 128];
+        uint8_t parent[64];
+        pair[0] = 0x01;
+        memcpy(pair + 1, level + (size_t)left * 64, 64);
+        memcpy(pair + 65, level + (size_t)right * 64, 64);
+        if (mxd_sha512(pair, sizeof(pair), parent) != 0) {
+          free(level);
+          return -1;
+        }
+        memcpy(level + (size_t)i * 64, parent, 64);   /* slot i is at or below the two just read */
+      }
+      size = next;
+    }
+    memcpy(top, level, 64);
+    free(level);
+  }
+
+  uint8_t final[MXD_TXROOT_TAG_LEN + 4 + 64];
+  memcpy(final, MXD_TXROOT_TAG, MXD_TXROOT_TAG_LEN);
+  final[MXD_TXROOT_TAG_LEN + 0] = (uint8_t)(count >> 24);
+  final[MXD_TXROOT_TAG_LEN + 1] = (uint8_t)(count >> 16);
+  final[MXD_TXROOT_TAG_LEN + 2] = (uint8_t)(count >> 8);
+  final[MXD_TXROOT_TAG_LEN + 3] = (uint8_t)count;
+  memcpy(final + MXD_TXROOT_TAG_LEN + 4, top, 64);
+  return mxd_sha512(final, sizeof(final), root) == 0 ? 0 : -1;
+}
+
+int mxd_calculate_merkle_root(const mxd_block_t *block, uint8_t root[64]) {
+  if (!block || !root) {
     return -1;
   }
-  
-  if (block->transaction_set_frozen) {
-    return 0; // Already frozen
+  if (block->transaction_count > 0 && !block->transactions) {
+    return -1;
   }
-  
+  for (uint32_t i = 0; i < block->transaction_count; i++) {
+    if (!block->transactions[i].data || block->transactions[i].length == 0) {
+      return -1;
+    }
+  }
+
+  // v12: the root commits the number of transactions and tells a transaction
+  // from an inner node. Blocks up to v11 keep the construction below.
+  if (block->version >= 12) {
+    return transaction_root_v12(block, root);
+  }
+
   // Calculate merkle root over all transactions using a proper binary merkle tree
   // This enables SPV (Simplified Payment Verification) proofs
   if (block->transaction_count == 0) {
     // No transactions - use zero hash
-    memset(block->merkle_root, 0, 64);
+    memset(root, 0, 64);
   } else if (block->transaction_count == 1) {
     // Single transaction - hash it directly
-    if (mxd_sha512(block->transactions[0].data, block->transactions[0].length, block->merkle_root) != 0) {
+    if (mxd_sha512(block->transactions[0].data, block->transactions[0].length, root) != 0) {
       return -1;
     }
   } else {
@@ -796,8 +927,131 @@ int mxd_freeze_transaction_set(mxd_block_t *block) {
     }
     
     // Copy root hash
-    memcpy(block->merkle_root, current_level, 64);
+    memcpy(root, current_level, 64);
     free(current_level);
+  }
+
+  return 0;
+}
+
+// Root over the validator-management entries of a block (v12 hash preimage):
+//   SHA-512( "MXD-MEMB-V1\0" || n_join(4) || JOIN entries || n_evict(4) || EVICT entries )
+// with every entry in the byte layout it has inside a serialized block and in
+// block order. An empty set hashes the same way (two zero counts).
+#define MXD_MEMBERSHIP_ROOT_TAG "MXD-MEMB-V1"
+#define MXD_MEMBERSHIP_ROOT_TAG_LEN 12   /* includes the trailing NUL */
+int mxd_calculate_membership_root(const mxd_block_t *block, uint8_t root[64]) {
+  if (!block || !root) {
+    return -1;
+  }
+  if ((block->rapid_membership_count > 0 && !block->rapid_membership_entries) ||
+      (block->rapid_eviction_count > 0 && !block->rapid_eviction_entries)) {
+    return -1;
+  }
+
+  size_t size = MXD_MEMBERSHIP_ROOT_TAG_LEN + 4 + 4;
+  for (uint32_t i = 0; i < block->rapid_membership_count; i++) {
+    const mxd_rapid_membership_entry_t *e = &block->rapid_membership_entries[i];
+    if (e->public_key_length > sizeof(e->public_key) || e->signature_length > MXD_SIGNATURE_MAX) {
+      return -1;
+    }
+    size += 32 + 8 + 1 + 2 + e->public_key_length + 2 + e->signature_length;
+  }
+  for (uint32_t i = 0; i < block->rapid_eviction_count; i++) {
+    const mxd_rapid_eviction_entry_t *e = &block->rapid_eviction_entries[i];
+    if (e->evictor_public_key_length > sizeof(e->evictor_public_key) || e->signature_length > MXD_SIGNATURE_MAX) {
+      return -1;
+    }
+    size += 32 + 32 + 8 + 1 + 2 + e->evictor_public_key_length + 2 + e->signature_length;
+  }
+
+  uint8_t *buf = malloc(size);
+  if (!buf) {
+    return -1;
+  }
+  uint8_t *p = buf;
+  memcpy(p, MXD_MEMBERSHIP_ROOT_TAG, MXD_MEMBERSHIP_ROOT_TAG_LEN);
+  p += MXD_MEMBERSHIP_ROOT_TAG_LEN;
+
+  mxd_write_u32_be(&p, block->rapid_membership_count);
+  for (uint32_t i = 0; i < block->rapid_membership_count; i++) {
+    const mxd_rapid_membership_entry_t *e = &block->rapid_membership_entries[i];
+    mxd_write_bytes(&p, e->node_address, 32);
+    mxd_write_u64_be(&p, e->timestamp);
+    mxd_write_u8(&p, e->algo_id);
+    mxd_write_u16_be(&p, e->public_key_length);
+    mxd_write_bytes(&p, e->public_key, e->public_key_length);
+    mxd_write_u16_be(&p, e->signature_length);
+    mxd_write_bytes(&p, e->signature, e->signature_length);
+  }
+
+  mxd_write_u32_be(&p, block->rapid_eviction_count);
+  for (uint32_t i = 0; i < block->rapid_eviction_count; i++) {
+    const mxd_rapid_eviction_entry_t *e = &block->rapid_eviction_entries[i];
+    mxd_write_bytes(&p, e->target_addr, 32);
+    mxd_write_bytes(&p, e->evictor_addr, 32);
+    mxd_write_u64_be(&p, e->timestamp);
+    mxd_write_u8(&p, e->evictor_algo_id);
+    mxd_write_u16_be(&p, e->evictor_public_key_length);
+    mxd_write_bytes(&p, e->evictor_public_key, e->evictor_public_key_length);
+    mxd_write_u16_be(&p, e->signature_length);
+    mxd_write_bytes(&p, e->signature, e->signature_length);
+  }
+
+  int rc = mxd_sha512(buf, size, root);
+  free(buf);
+  return rc;
+}
+
+// Recompute the three roots a block commits to and compare them with the
+// fields it carries. The hash covers the roots, not the content: without this
+// a body can be swapped under a signed hash.
+int mxd_verify_block_roots(const mxd_block_t *block) {
+  if (!block) {
+    return -1;
+  }
+  uint8_t computed[64];
+
+  if (mxd_calculate_merkle_root(block, computed) != 0 ||
+      memcmp(computed, block->merkle_root, 64) != 0) {
+    MXD_LOG_ERROR("blockchain", "Block h=%u: Merkle root does not match its transactions", block->height);
+    return -1;
+  }
+  if (block->version >= 3) {
+    if (mxd_calculate_contracts_state_root(block, computed) != 0 ||
+        memcmp(computed, block->contracts_state_root, 64) != 0) {
+      MXD_LOG_ERROR("blockchain", "Block h=%u: contracts state root does not match its content", block->height);
+      return -1;
+    }
+  }
+  if (block->version >= 4) {
+    if (mxd_calculate_validator_scores_root(block, computed) != 0 ||
+        memcmp(computed, block->validator_scores_root, 64) != 0) {
+      MXD_LOG_ERROR("blockchain", "Block h=%u: validator scores root does not match its entries", block->height);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+// Freeze transaction set and calculate final merkle root
+// MINOR FIX: Document block closing time enforcement
+// NOTE: Blocks should close after 5 seconds if they contain transactions.
+// This enforcement is currently handled at the node/application level rather than
+// in this library function. The 5-second timeout should be implemented in the
+// block proposal and validation logic in the node application.
+int mxd_freeze_transaction_set(mxd_block_t *block) {
+  if (!block) {
+    return -1;
+  }
+  
+  if (block->transaction_set_frozen) {
+    return 0; // Already frozen
+  }
+  
+  // Merkle root over the transaction entries (see mxd_calculate_merkle_root)
+  if (mxd_calculate_merkle_root(block, block->merkle_root) != 0) {
+    return -1;
   }
 
   // Calculate contracts state root for v3+ blocks

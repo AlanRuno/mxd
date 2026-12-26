@@ -55,6 +55,15 @@ int mxd_serialize_block_for_network(const mxd_block_t *block, uint8_t **data, si
 
 int mxd_block_exists_at_height(uint32_t height);
 
+// 1 when `block` is the block the height index holds at block->height (part
+// of this node's chain), 0 when it is only known by hash or not at all.
+int mxd_block_is_canonical(const mxd_block_t *block);
+
+// 1 when this node already holds a genesis block (the chain has started),
+// 0 otherwise (including when the database is not open). Genesis coordination
+// is only meaningful while this returns 0.
+int mxd_genesis_block_stored(void);
+
 int mxd_fill_block_gaps(uint32_t *gaps, uint32_t max_gaps, uint32_t *gap_count);
 
 // Advance current_height through any contiguous blocks already in the DB.
@@ -83,6 +92,19 @@ int mxd_rollback_to_height(uint32_t target_height);
 // the number of heights rewritten, 0 when consistent, -1 on error. Call once
 // at start-up before the rapid table is rebuilt from the chain.
 int mxd_repair_height_index(void);
+
+// Protocol v12: block records written through a state view, so a block and
+// the state it produces are committed in one batch (see mxd_state_view.h).
+//   mxd_db_view_put_block          the block under its hash key and, when
+//                                  with_height_key is set, its height key
+//   mxd_db_view_delete_height_key  take a height out of the index
+//   mxd_db_view_commit_with_height add the block count to the view, commit
+//                                  everything atomically and update the
+//                                  in-memory height
+struct mxd_state_view;
+int mxd_db_view_put_block(struct mxd_state_view *view, const mxd_block_t *block, int with_height_key);
+int mxd_db_view_delete_height_key(struct mxd_state_view *view, uint32_t height);
+int mxd_db_view_commit_with_height(struct mxd_state_view *view, uint32_t new_count);
 
 // Test hook: store a block without the parent-continuity check of
 // mxd_store_block (to build the legacy inconsistent state the repair fixes).

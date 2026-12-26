@@ -125,8 +125,7 @@ int mxd_init_mempool(void) {
 
   if (mempool) {
     for (size_t i = 0; i < mempool_size; i++) {
-      free(mempool[i].tx.inputs);
-      free(mempool[i].tx.outputs);
+      mxd_free_transaction(&mempool[i].tx);
     }
     free(mempool);
     mempool = NULL;
@@ -197,12 +196,28 @@ static int evict_lowest_priority_tx(void) {
   
   size_t lowest_idx = mempool_size - 1;
   
-  free(mempool[lowest_idx].tx.inputs);
-  free(mempool[lowest_idx].tx.outputs);
+  // Entries own deep copies (per-input public key and signature included).
+  mxd_free_transaction(&mempool[lowest_idx].tx);
   
   mempool_size--;
   mxd_metrics_increment("mempool_evictions_total");
   
+  return 0;
+}
+
+// 1 when the two transactions spend at least one common output.
+static int tx_inputs_overlap(const mxd_transaction_t *a, const mxd_transaction_t *b) {
+  if (!a->inputs || !b->inputs) {
+    return 0;
+  }
+  for (uint32_t i = 0; i < a->input_count; i++) {
+    for (uint32_t j = 0; j < b->input_count; j++) {
+      if (a->inputs[i].output_index == b->inputs[j].output_index &&
+          memcmp(a->inputs[i].prev_tx_hash, b->inputs[j].prev_tx_hash, 64) == 0) {
+        return 1;
+      }
+    }
+  }
   return 0;
 }
 
@@ -228,14 +243,6 @@ int mxd_add_to_mempool_with_peer(const mxd_transaction_t *tx,
 
   pthread_mutex_lock(&mempool_mutex);
 
-  if (mempool_size >= MXD_MAX_MEMPOOL_SIZE) {
-    if (evict_lowest_priority_tx() != 0) {
-      pthread_mutex_unlock(&mempool_mutex);
-      if (peer_id) release_peer_quota(peer_id, tx_size);
-      return -1;
-    }
-  }
-
   uint8_t tx_hash[64];
   if (mxd_calculate_tx_hash(tx, tx_hash) != 0) {
     pthread_mutex_unlock(&mempool_mutex);
@@ -247,6 +254,23 @@ int mxd_add_to_mempool_with_peer(const mxd_transaction_t *tx,
     uint8_t existing_hash[64];
     if (mxd_calculate_tx_hash(&mempool[i].tx, existing_hash) == 0 &&
         memcmp(existing_hash, tx_hash, 64) == 0) {
+      pthread_mutex_unlock(&mempool_mutex);
+      if (peer_id) release_peer_quota(peer_id, tx_size);
+      return -1;
+    }
+    // First seen wins: an output can be spent by one pending transaction
+    // only. A second spender could never share a block with the first, so
+    // it is not kept waiting.
+    if (tx_inputs_overlap(&mempool[i].tx, tx)) {
+      pthread_mutex_unlock(&mempool_mutex);
+      if (peer_id) release_peer_quota(peer_id, tx_size);
+      return -1;
+    }
+  }
+
+  // Make room only for a transaction that is actually going to be stored.
+  if (mempool_size >= MXD_MAX_MEMPOOL_SIZE) {
+    if (evict_lowest_priority_tx() != 0) {
       pthread_mutex_unlock(&mempool_mutex);
       if (peer_id) release_peer_quota(peer_id, tx_size);
       return -1;
@@ -280,6 +304,85 @@ int mxd_add_to_mempool(const mxd_transaction_t *tx, mxd_tx_priority_t priority) 
   return mxd_add_to_mempool_with_peer(tx, priority, NULL);
 }
 
+// 1 when a transaction with this canonical identifier is pending.
+static int mempool_contains(const uint8_t tx_hash[64]) {
+  int found = 0;
+
+  pthread_mutex_lock(&mempool_mutex);
+  for (size_t i = 0; mempool && i < mempool_size; i++) {
+    uint8_t current_hash[64];
+    if (mxd_calculate_tx_hash(&mempool[i].tx, current_hash) == 0 &&
+        memcmp(current_hash, tx_hash, 64) == 0) {
+      found = 1;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&mempool_mutex);
+
+  return found;
+}
+
+int mxd_mempool_admit_transaction(mxd_transaction_t *tx, mxd_tx_priority_t priority) {
+  if (!tx) {
+    return -1;
+  }
+
+  // Only spends are accepted from outside; outputs without inputs are
+  // created by the protocol itself, never relayed.
+  if (tx->is_coinbase || tx->input_count == 0) {
+    return -1;
+  }
+
+  // The identifier is a function of the content. Whatever the sender wrote
+  // in the field is replaced, so every later use of tx_hash (UTXO keys,
+  // mempool lookups, block serialization) sees the canonical value.
+  if (mxd_calculate_tx_hash(tx, tx->tx_hash) != 0) {
+    return -1;
+  }
+
+  // Already pending: nothing to check again. Gossip delivers the same
+  // transaction once per peer, and a repeat must not cost a validation.
+  if (mempool_contains(tx->tx_hash)) {
+    return -1;
+  }
+
+  // Same rule set as the HTTP submission path: a transaction that could not
+  // be applied must not reach a block proposal.
+  if (mxd_validate_transaction(tx) != 0) {
+    return -1;
+  }
+
+  return mxd_add_to_mempool(tx, priority);
+}
+
+int mxd_mempool_admit_wire_transaction(const uint8_t *data, size_t data_len,
+                                       uint8_t **relay_out, size_t *relay_len) {
+  if (relay_out) *relay_out = NULL;
+  if (relay_len) *relay_len = 0;
+  if (!data || data_len == 0) {
+    return -1;
+  }
+
+  mxd_transaction_t tx;
+  memset(&tx, 0, sizeof(tx));
+  if (mxd_deserialize_transaction(data, data_len, &tx) != 0) {
+    return -1;
+  }
+
+  int rc = mxd_mempool_admit_transaction(&tx, MXD_PRIORITY_MEDIUM);
+  if (rc == 0 && relay_out && relay_len) {
+    // Re-serialize from the parsed fields: the forwarded copy carries the
+    // canonical tx_hash and nothing that was appended to the payload.
+    *relay_out = mxd_serialize_transaction(&tx, relay_len);
+    if (!*relay_out) {
+      *relay_len = 0;
+    }
+  }
+
+  mxd_free_transaction(&tx);
+  return rc;
+}
+
 int mxd_remove_from_mempool(const uint8_t tx_hash[64]) {
   if (!tx_hash || !mempool) {
     return -1;
@@ -291,8 +394,7 @@ int mxd_remove_from_mempool(const uint8_t tx_hash[64]) {
     uint8_t current_hash[64];
     if (mxd_calculate_tx_hash(&mempool[i].tx, current_hash) == 0 &&
         memcmp(current_hash, tx_hash, 64) == 0) {
-      free(mempool[i].tx.inputs);
-      free(mempool[i].tx.outputs);
+      mxd_free_transaction(&mempool[i].tx);
 
       if (i < mempool_size - 1) {
         memmove(&mempool[i], &mempool[i + 1],
@@ -372,32 +474,104 @@ int mxd_clean_mempool(uint64_t max_age) {
   size_t write_index = 0;
 
   for (size_t i = 0; i < mempool_size; i++) {
-    if (current_time - mempool[i].timestamp <= max_age) {
+    // An entry stamped in the future (clock stepped back) counts as new.
+    uint64_t age = current_time > mempool[i].timestamp ? current_time - mempool[i].timestamp : 0;
+    if (age <= max_age) {
       if (i != write_index) {
-        // Free destination transaction resources
-        free(mempool[write_index].tx.inputs);
-        free(mempool[write_index].tx.outputs);
-
-        // Copy entry
+        // The destination slot was emptied earlier in this pass (its entry
+        // expired and was freed, or was moved down), so the entry moves in
+        // and the source slot gives up ownership.
         memcpy(&mempool[write_index], &mempool[i], sizeof(mxd_mempool_entry_t));
-
-        // Clear source pointers to prevent double free
-        mempool[i].tx.inputs = NULL;
-        mempool[i].tx.outputs = NULL;
+        memset(&mempool[i], 0, sizeof(mxd_mempool_entry_t));
       }
       write_index++;
     } else {
-      // Free expired transaction resources
-      free(mempool[i].tx.inputs);
-      free(mempool[i].tx.outputs);
-      mempool[i].tx.inputs = NULL;
-      mempool[i].tx.outputs = NULL;
+      // Expired: release the whole deep copy and leave the slot empty.
+      mxd_free_transaction(&mempool[i].tx);
+      memset(&mempool[i], 0, sizeof(mxd_mempool_entry_t));
     }
   }
 
   mempool_size = write_index;
   pthread_mutex_unlock(&mempool_mutex);
   return 0;
+}
+
+// Time of the last expiry sweep run by mxd_mempool_maintain (0 = never).
+static uint64_t last_expiry_sweep = 0;
+static pthread_mutex_t maintain_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+size_t mxd_mempool_maintain(void) {
+  uint64_t now = (uint64_t)time(NULL);
+
+  pthread_mutex_lock(&maintain_mutex);
+  int due = (last_expiry_sweep == 0 || now < last_expiry_sweep ||
+             now - last_expiry_sweep >= MXD_MEMPOOL_SWEEP_INTERVAL_SEC);
+  if (due) {
+    last_expiry_sweep = now;
+  }
+  pthread_mutex_unlock(&maintain_mutex);
+  if (!due) {
+    return 0;
+  }
+
+  size_t before = mxd_get_mempool_size();
+  if (before == 0 || mxd_clean_mempool(MXD_MEMPOOL_MAX_AGE_SEC) != 0) {
+    return 0;
+  }
+  size_t after = mxd_get_mempool_size();
+  return before > after ? before - after : 0;
+}
+
+void mxd_test_mempool_age(uint64_t seconds) {
+  pthread_mutex_lock(&maintain_mutex);
+  if (last_expiry_sweep > seconds) {
+    last_expiry_sweep -= seconds;
+  }
+  pthread_mutex_unlock(&maintain_mutex);
+
+  pthread_mutex_lock(&mempool_mutex);
+  for (size_t i = 0; i < mempool_size; i++) {
+    mempool[i].timestamp = mempool[i].timestamp > seconds ? mempool[i].timestamp - seconds : 0;
+  }
+  pthread_mutex_unlock(&mempool_mutex);
+}
+
+size_t mxd_mempool_drop_invalid(size_t max_checked) {
+  size_t count = mxd_get_mempool_size();
+  if (count == 0 || max_checked == 0) {
+    return 0;
+  }
+  if (count > max_checked) {
+    count = max_checked;
+  }
+
+  // Validate copies outside the mempool lock: validation reads the UTXO
+  // database and verifies signatures.
+  mxd_transaction_t *txs = calloc(count, sizeof(mxd_transaction_t));
+  if (!txs) {
+    return 0;
+  }
+  if (mxd_get_priority_transactions(txs, &count, MXD_PRIORITY_LOW) != 0) {
+    free(txs);
+    return 0;
+  }
+
+  size_t removed = 0;
+  for (size_t i = 0; i < count; i++) {
+    uint8_t canonical[64];
+    if (mxd_calculate_tx_hash(&txs[i], canonical) == 0) {
+      memcpy(txs[i].tx_hash, canonical, 64);
+      if (mxd_validate_transaction(&txs[i]) != 0 &&
+          mxd_remove_from_mempool(canonical) == 0) {
+        removed++;
+      }
+    }
+    mxd_free_transaction(&txs[i]);
+  }
+
+  free(txs);
+  return removed;
 }
 
 size_t mxd_get_mempool_size(void) {

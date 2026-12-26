@@ -91,6 +91,22 @@ int mxd_mark_utxo_spent_to_batch(rocksdb_writebatch_t *batch,
 int mxd_add_utxo_to_batch(rocksdb_writebatch_t *batch, const mxd_utxo_t *utxo);
 int mxd_utxo_commit_batch(rocksdb_writebatch_t *batch);
 
+// Digest of the unspent outputs this node holds (owner, amount and
+// multi-signature terms of each, in key order; spent records are left out),
+// with their number and their sum. Two nodes with the same digest hold the
+// same unspent outputs. Returns 0, or -1 if the records cannot be read.
+int mxd_utxo_unspent_digest(uint8_t digest[64], uint64_t *count, mxd_amount_t *total);
+
+// Protocol v12: UTXO access through a state view (see mxd_state_view.h).
+// mxd_utxo_view_get returns 0 when the output exists (spent or not), 1 when
+// it does not, -1 on error; the record is read from the view first, then from
+// the database. mxd_utxo_view_put writes the record and its owner-index key
+// into the view; nothing reaches the database until the view is committed.
+struct mxd_state_view;
+int mxd_utxo_view_get(struct mxd_state_view *view, const uint8_t tx_hash[64], uint32_t output_index,
+                      mxd_utxo_t *utxo);
+int mxd_utxo_view_put(struct mxd_state_view *view, const mxd_utxo_t *utxo);
+
 // Flush UTXO database to disk (for checkpointing)
 int mxd_flush_utxo_db(void);
 

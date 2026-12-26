@@ -113,8 +113,8 @@ static void test_mempool_cleaning(void) {
   assert(mxd_clean_mempool(3600) == 0); // 1 hour max age
   assert(mxd_get_mempool_size() == 1);
 
-  // Sleep for 1 second
-  sleep(1);
+  // Make the entry a minute old (no dependence on the wall clock)
+  mxd_test_mempool_age(60);
 
   // Clean with very short age (should remove all)
   assert(mxd_clean_mempool(0) == 0);

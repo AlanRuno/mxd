@@ -107,6 +107,22 @@ target_link_libraries(mxd_p2p_keepalive_tests
 add_test(NAME p2p_keepalive_tests COMMAND mxd_p2p_keepalive_tests)
 set_tests_properties(p2p_keepalive_tests PROPERTIES ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
 
+# PEERS reply builder (pure): capped at MXD_PEERS_PER_MESSAGE entries and
+# never written past its buffer, with up to MXD_MAX_PEERS active peers.
+add_executable(mxd_p2p_peers_payload_tests
+    test_p2p_peers_payload.c
+)
+
+target_link_libraries(mxd_p2p_peers_payload_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+    pthread
+)
+
+add_test(NAME p2p_peers_payload_tests COMMAND mxd_p2p_peers_payload_tests)
+set_tests_properties(p2p_peers_payload_tests PROPERTIES ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
 # HTTP API responses larger than the former 16 KB response buffer (real socket).
 add_executable(mxd_http_response_tests
     test_http_response.c
@@ -202,6 +218,162 @@ target_link_libraries(mxd_consensus_v11_tests
 
 add_test(NAME consensus_v11_tests COMMAND mxd_consensus_v11_tests)
 set_tests_properties(consensus_v11_tests PROPERTIES ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
+# Protocol v12: authenticated blocks, full transaction validation against a
+# state view, atomic block application, bridge rules in consensus.
+add_executable(mxd_consensus_v12_tests
+    test_consensus_v12.c
+)
+
+target_link_libraries(mxd_consensus_v12_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+)
+
+add_test(NAME consensus_v12_tests COMMAND mxd_consensus_v12_tests)
+set_tests_properties(consensus_v12_tests PROPERTIES ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
+# The working copy of the state v12 blocks are validated against: overlay
+# reads, single-batch commit, undo journal.
+add_executable(mxd_state_view_tests
+    test_state_view.c
+)
+
+target_link_libraries(mxd_state_view_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+)
+
+add_test(NAME state_view_tests COMMAND mxd_state_view_tests)
+set_tests_properties(state_view_tests PROPERTIES ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
+# Genesis coordination ends with the genesis block: on a node that holds
+# block 0 the GENESIS_* messages neither sign, register keys nor add pending
+# members; a network without block 0 still coordinates.
+add_executable(mxd_genesis_gate_tests
+    test_genesis_gate.c
+)
+
+target_link_libraries(mxd_genesis_gate_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+)
+
+add_test(NAME genesis_gate_tests COMMAND mxd_genesis_gate_tests)
+set_tests_properties(genesis_gate_tests PROPERTIES ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
+# GENESIS_SIGN_RESPONSE assembled by a node with an ML-DSA-87 identity
+# (4627-byte signature) stays inside its buffer.
+add_executable(mxd_genesis_sign_response_tests
+    test_genesis_sign_response.c
+)
+
+target_link_libraries(mxd_genesis_sign_response_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+)
+
+add_test(NAME genesis_sign_response_tests COMMAND mxd_genesis_sign_response_tests)
+set_tests_properties(genesis_sign_response_tests PROPERTIES ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
+# Transactions arriving from peers: canonical tx_hash, full validation before
+# the mempool, canonical serialization on relay.
+add_executable(mxd_tx_admission_tests
+    test_tx_admission.c
+)
+
+target_link_libraries(mxd_tx_admission_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+)
+
+add_test(NAME tx_admission_tests COMMAND mxd_tx_admission_tests)
+set_tests_properties(tx_admission_tests PROPERTIES ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
+# Proposer: every mempool transaction is re-validated and given its canonical
+# tx_hash before it enters the block, one spender per input, and an own block
+# that does not apply to the local state is discarded (drives the real tick).
+add_executable(mxd_proposer_inclusion_tests
+    test_proposer_inclusion.c
+)
+
+target_link_libraries(mxd_proposer_inclusion_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+)
+
+add_test(NAME proposer_inclusion_tests COMMAND mxd_proposer_inclusion_tests)
+set_tests_properties(proposer_inclusion_tests PROPERTIES TIMEOUT 120 ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
+# Mempool policy: one pending spender per output, expiry after
+# MXD_MEMPOOL_MAX_AGE_SEC (driven by the consensus tick), and entries that
+# leave the mempool release all their memory.
+add_executable(mxd_mempool_policy_tests
+    test_mempool_policy.c
+)
+
+target_link_libraries(mxd_mempool_policy_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+)
+
+add_test(NAME mempool_policy_tests COMMAND mxd_mempool_policy_tests)
+set_tests_properties(mempool_policy_tests PROPERTIES ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
+# Fallback-proposer clock: held at zero while there is nothing to propose, so
+# after an idle period only the primary proposes; a fallback takes over after
+# a full slot with work pending (drives the real tick).
+add_executable(mxd_proposer_timeout_tests
+    test_proposer_timeout.c
+)
+
+target_link_libraries(mxd_proposer_timeout_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+)
+
+add_test(NAME proposer_timeout_tests COMMAND mxd_proposer_timeout_tests)
+set_tests_properties(proposer_timeout_tests PROPERTIES TIMEOUT 120 ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
+# Block signatures are verified with the algorithm of the validator's
+# registered key (and only if that key has the right length), on the
+# per-signature admission path and on whole-chain verification.
+add_executable(mxd_validation_chain_algo_tests
+    test_validation_chain_algo.c
+)
+
+target_link_libraries(mxd_validation_chain_algo_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+)
+
+add_test(NAME validation_chain_algo_tests COMMAND mxd_validation_chain_algo_tests)
+set_tests_properties(validation_chain_algo_tests PROPERTIES ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
+# Deep-fork recovery: the certification quorum is taken over the validator
+# set committed locally at the common ancestor, never over what the candidate
+# declares about itself.
+add_executable(mxd_deep_fork_quorum_tests
+    test_deep_fork_quorum.c
+)
+
+target_link_libraries(mxd_deep_fork_quorum_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+)
+
+add_test(NAME deep_fork_quorum_tests COMMAND mxd_deep_fork_quorum_tests)
+set_tests_properties(deep_fork_quorum_tests PROPERTIES ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
 
 # Validation-chain reconciliation: peer-chain prefix compatibility and the
 # per-(height, hash) request backoff that replaced the permanent re-request
@@ -574,6 +746,17 @@ target_link_libraries(mxd_v7_chain_id_tests
 )
 add_test(NAME v7_chain_id_tests COMMAND mxd_v7_chain_id_tests)
 set_tests_properties(v7_chain_id_tests PROPERTIES ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
+add_executable(mxd_block_deserialize_tests
+    test_block_deserialize.c
+)
+target_link_libraries(mxd_block_deserialize_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+)
+add_test(NAME block_deserialize_tests COMMAND mxd_block_deserialize_tests)
+set_tests_properties(block_deserialize_tests PROPERTIES ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
 
 add_executable(mxd_v7_domain_tags_tests
     test_v7_domain_tags.c

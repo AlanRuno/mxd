@@ -295,6 +295,20 @@ int mxd_validate_join_request(const mxd_validator_join_request_t *request,
         }
     }
 
+    // 0b. v12, foundational phase: where admission is restricted, only an
+    // address on the admission list of the network may JOIN.
+    {
+        extern int mxd_get_blockchain_height(uint32_t *height);
+        uint32_t next_height = 0;
+        mxd_network_type_t network = mxd_get_network_type();
+        if (mxd_get_blockchain_height(&next_height) == 0 &&
+            mxd_validator_admission_restricted(network, next_height) &&
+            !mxd_validator_listed(network, next_height, request->node_address)) {
+            MXD_LOG_WARN("validator", "Join request rejected: the address is not on the validator admission list of this network");
+            return -1;
+        }
+    }
+
     // 1. Validate timestamp to prevent replay attacks (SECURITY: Issue #6)
     uint64_t current_time = mxd_now_ms();
     uint64_t max_future_ms = 60000;  // Max 1 minute in future
@@ -889,6 +903,20 @@ int mxd_submit_validator_evict_with_pubkey(const uint8_t *target_addr,
     if (!target_addr || !self_addr || !self_public_key || !self_private_key) return -1;
     if (self_algo_id != MXD_SIGALG_ED25519 && self_algo_id != MXD_SIGALG_DILITHIUM5) return -1;
     /* v8 design point (6): self-EVICT is allowed as a graceful-exit path. */
+    /* v12, foundational phase: no request is signed against a listed
+     * validator other than this node; no block could carry it. */
+    {
+        extern int mxd_get_blockchain_height(uint32_t *height);
+        uint32_t next_height = 0;
+        mxd_network_type_t network = mxd_get_network_type();
+        if (mxd_get_blockchain_height(&next_height) == 0 &&
+            mxd_validator_admission_restricted(network, next_height) &&
+            memcmp(self_addr, target_addr, 32) != 0 &&
+            mxd_validator_listed(network, next_height, target_addr)) {
+            MXD_LOG_DEBUG("validator", "EVICT not submitted: the target is on the validator admission list");
+            return -1;
+        }
+    }
     if (self_public_key_length > 2592) return -1;
     if (evict_pool_ensure_init() != 0) return -1;
 
@@ -973,6 +1001,21 @@ int mxd_validate_evict_request(const mxd_validator_evict_request_t *request,
     }
     if (!evictor_in) { MXD_LOG_WARN("validator", "EVICT rejected: evictor not in active set"); return -1; }
     if (!target_in)  { MXD_LOG_WARN("validator", "EVICT rejected: target not in active set");  return -1; }
+
+    /* v12, foundational phase: where admission is restricted, a listed
+     * validator leaves only by its own EVICT. */
+    {
+        extern int mxd_get_blockchain_height(uint32_t *height);
+        uint32_t next_height = 0;
+        mxd_network_type_t network = mxd_get_network_type();
+        if (mxd_get_blockchain_height(&next_height) == 0 &&
+            mxd_validator_admission_restricted(network, next_height) &&
+            memcmp(request->evictor_addr, request->target_addr, 32) != 0 &&
+            mxd_validator_listed(network, next_height, request->target_addr)) {
+            MXD_LOG_WARN("validator", "EVICT rejected: the target is on the validator admission list and only it can sign its exit");
+            return -1;
+        }
+    }
 
     /* v8 design point (4): 5-minute grace period for freshly-added
      * validators. Protects a JOINer whose balance is fluctuating just below

@@ -3,6 +3,7 @@
 #include "../include/mxd_blockchain.h"
 #include "../include/mxd_logging.h"
 #include "../include/mxd_transaction.h"
+#include "../include/mxd_block_accept.h"
 #include "../include/mxd_endian.h"
 #include "../include/mxd_mempool.h"
 #include "../include/mxd_crypto.h"
@@ -423,8 +424,20 @@ char* handle_transaction_submit(const char *post_data, int *status_code) {
         return strdup("{\"error\":\"Failed to add transaction to mempool\"}");
     }
 
-    // Broadcast transaction to all peers
-    mxd_broadcast_message(MXD_MSG_TRANSACTIONS, tx_data, tx_data_len);
+    // Broadcast transaction to all peers. tx.tx_hash now holds the canonical
+    // identifier, so the transaction is re-serialized instead of forwarding
+    // the submitted bytes: peers receive the same canonical encoding the
+    // mempool holds, without the submitter's tx_hash field or trailing bytes.
+    {
+        size_t canonical_len = 0;
+        uint8_t *canonical = mxd_serialize_transaction(&tx, &canonical_len);
+        if (canonical) {
+            mxd_broadcast_message(MXD_MSG_TRANSACTIONS, canonical, canonical_len);
+            free(canonical);
+        } else {
+            MXD_LOG_WARN("http_api", "Transaction accepted but could not be serialized for broadcast");
+        }
+    }
     free(tx_data);
 
     // Build success response with transaction hash (canonical, from tx.tx_hash)
@@ -434,7 +447,9 @@ char* handle_transaction_submit(const char *post_data, int *status_code) {
     }
 
     char *response = malloc(256);
-    snprintf(response, 256, "{\"success\":true,\"tx_hash\":\"%s\"}", tx_hash_hex);
+    if (response) {
+        snprintf(response, 256, "{\"success\":true,\"tx_hash\":\"%s\"}", tx_hash_hex);
+    }
 
     mxd_free_transaction(&tx);
 
@@ -725,12 +740,14 @@ static char* handle_balance(const char *address_hex, int *status_code) {
     mxd_get_utxo_stats(&total_utxo_count, &pruned_utxo_count, &utxo_total_value);
 
     char *response = malloc(512);
-    snprintf(response, 512, "{\"address\":\"%s\",\"balance\":%llu,\"balance_mxd\":%.8f,"
-             "\"utxo_count\":%zu,\"spent_count\":%zu,\"unspent_count\":%zu,"
-             "\"db_total_utxos\":%zu,\"db_spent_utxos\":%zu,\"db_total_supply\":%llu}",
-             address_hex, (unsigned long long)balance, (double)balance / 100000000.0,
-             utxo_count, spent_count, unspent_count,
-             total_utxo_count, pruned_utxo_count, (unsigned long long)utxo_total_value);
+    if (response) {
+        snprintf(response, 512, "{\"address\":\"%s\",\"balance\":%llu,\"balance_mxd\":%.8f,"
+                 "\"utxo_count\":%zu,\"spent_count\":%zu,\"unspent_count\":%zu,"
+                 "\"db_total_utxos\":%zu,\"db_spent_utxos\":%zu,\"db_total_supply\":%llu}",
+                 address_hex, (unsigned long long)balance, (double)balance / 100000000.0,
+                 utxo_count, spent_count, unspent_count,
+                 total_utxo_count, pruned_utxo_count, (unsigned long long)utxo_total_value);
+    }
     return response;
 }
 
@@ -816,9 +833,11 @@ static char* handle_contract_deploy(const char *post_data, int *status_code) {
 
     // Build success response
     char *response = malloc(512);
-    snprintf(response, 512,
-        "{\"success\":true,\"contract_hash\":\"%s\",\"gas_used\":%llu}",
-        hash_hex, (unsigned long long)state.gas_used);
+    if (response) {
+        snprintf(response, 512,
+            "{\"success\":true,\"contract_hash\":\"%s\",\"gas_used\":%llu}",
+            hash_hex, (unsigned long long)state.gas_used);
+    }
 
     return response;
 }
@@ -950,14 +969,15 @@ static char* handle_contract_call(const char *post_data, int *status_code) {
     IM3Function func;
     M3Result result = m3_FindFunction(&func, runtime, function_name);
     if (result) {
-        free(function_name);
-        if (params) free(params);
-        mxd_free_contract_state(&state);
-
         char error_msg[256];
         snprintf(error_msg, sizeof(error_msg),
                 "{\"error\":\"Function not found\",\"function\":\"%s\",\"details\":\"%s\"}",
                 function_name, result);
+
+        free(function_name);
+        if (params) free(params);
+        mxd_free_contract_state(&state);
+
         *status_code = MHD_HTTP_NOT_FOUND;
         return strdup(error_msg);
     }
@@ -1409,6 +1429,18 @@ char* handle_bridge_submit(const char *post_data, int *status_code) {
         return strdup("{\"error\":\"Failed to calculate transaction hash\"}");
     }
 
+    // v12: the rules a block applies to a mint (source chain, destination
+    // chain, authorized contract, oracle set on chain, caps, replay) are
+    // applied here first, on a scratch view of the current state. A mint the
+    // next block would reject is refused now, with an error the submitter
+    // sees, instead of being queued and dropped by the proposer.
+    if (mxd_v12_check_pending_mint(&bridge_tx) != 0) {
+        mxd_free_transaction_v3(&bridge_tx);
+        mxd_free_bridge_payload(&payload);
+        *status_code = MHD_HTTP_FORBIDDEN;
+        return strdup("{\"error\":\"Mint rejected by the consensus rules (source chain, chain id, authorized contract, oracle set, caps or replay)\"}");
+    }
+
     // Step 5: Queue for block inclusion (NOT mempool — v3 bridge transactions
     // use the dedicated bridge queue picked up by the block proposer)
     if (mxd_queue_bridge_mint(&bridge_tx) != 0) {
@@ -1431,9 +1463,11 @@ char* handle_bridge_submit(const char *post_data, int *status_code) {
     }
 
     char *response = malloc(256);
-    snprintf(response, 256,
-        "{\"success\":true,\"tx_hash\":\"%s\",\"pending_count\":%zu}",
-        tx_hash_hex, mxd_pending_bridge_count());
+    if (response) {
+        snprintf(response, 256,
+            "{\"success\":true,\"tx_hash\":\"%s\",\"pending_count\":%zu}",
+            tx_hash_hex, mxd_pending_bridge_count());
+    }
 
     // Save values before freeing
     mxd_amount_t log_amount = payload.amount;
@@ -1553,9 +1587,11 @@ char* handle_admin_submit(const char *post_data, int *status_code) {
                  (unsigned long)tx.payload.admin->nonce);
 
     char *response = malloc(256);
-    snprintf(response, 256,
-             "{\"success\":true,\"tx_hash\":\"%s\",\"type\":\"%s\"}",
-             tx_hash_hex, type_name);
+    if (response) {
+        snprintf(response, 256,
+                 "{\"success\":true,\"tx_hash\":\"%s\",\"type\":\"%s\"}",
+                 tx_hash_hex, type_name);
+    }
 
     mxd_free_transaction_v3(&tx);
     free(tx_data);
@@ -1642,7 +1678,16 @@ static enum MHD_Result handle_request(void *cls,
         free(con_info->post_data);
         free(con_info);
         *con_cls = NULL;
-        
+
+        // A handler returns NULL when it could not allocate its reply
+        if (!json_response) {
+            json_response = strdup("{\"error\":\"Internal server error\"}");
+            status_code = MHD_HTTP_INTERNAL_SERVER_ERROR;
+        }
+        if (!json_response) {
+            return MHD_NO;
+        }
+
         struct MHD_Response *response = MHD_create_response_from_buffer(
             strlen(json_response), json_response, MHD_RESPMEM_MUST_FREE);
         MHD_add_response_header(response, "Content-Type", "application/json");
@@ -1819,7 +1864,9 @@ static enum MHD_Result handle_request(void *cls,
             char hex[65] = {0};
             for (int i = 0; i < 32; i++) snprintf(hex + i*2, 3, "%02x", chain_id[i]);
             json_response = malloc(128);
-            snprintf(json_response, 128, "{\"chain_id\":\"%s\"}", hex);
+            if (json_response) {
+                snprintf(json_response, 128, "{\"chain_id\":\"%s\"}", hex);
+            }
         } else {
             json_response = strdup("{\"chain_id\":\"0000000000000000000000000000000000000000000000000000000000000000\"}");
         }
@@ -1911,6 +1958,9 @@ send_response:
     if (!json_response) {
         json_response = strdup("{\"error\":\"Internal server error\"}");
         status_code = MHD_HTTP_INTERNAL_SERVER_ERROR;
+    }
+    if (!json_response) {
+        return MHD_NO;
     }
 
     struct MHD_Response *response = MHD_create_response_from_buffer(

@@ -389,6 +389,9 @@ int main(void) {
     remove_stale_db();
     mxd_network_type_t saved = mxd_get_network_type();
     mxd_set_network_type(MXD_NETWORK_DEVNET);   /* v11 from genesis */
+    /* These tests exercise the v11 rules on hand-built v8..v11 blocks; keep
+     * devnet below the v12 activation so they are judged by those rules. */
+    mxd_set_devnet_v12_activation_height(UINT32_MAX);
 
     make_validators();
     test_hash_binds_proposer();
@@ -401,6 +404,7 @@ int main(void) {
     mxd_close_blockchain_db();
 
     mxd_test_clear_validator_pubkeys();
+    mxd_set_devnet_v12_activation_height(0);
     mxd_set_network_type(saved);
     remove_stale_db();
     printf("\nAll protocol v11 tests passed.\n");
