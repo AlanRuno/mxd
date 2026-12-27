@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | **Status** | Draft |
-| **Version** | 1.1.0 |
+| **Version** | 1.1.1 |
 | **Created** | 2026-05-09 |
-| **Updated** | 2026-12-03 |
+| **Updated** | 2026-12-26 |
 | **Author(s)** | MXD Project |
 | **Requires** | MXD-CONS-01, MXD-04 |
 
@@ -143,6 +143,18 @@ A transaction entry of a v12 block is valid only if:
 **Consequences.** There is no partially applied block: a failure leaves the database byte for byte as it was. A bridge mark (`bridge_tx:`) exists only if the block that wrote it is part of the chain. Because transactions are validated in order against the view, a transaction may spend an output created earlier in the same block and never one created later.
 
 **Proposer.** Before it closes its block, the proposer validates each entry the same way against a scratch view and drops the ones that do not validate; it then passes its own block through this procedure before broadcasting it. An honest block is, by construction, one that every node accepts.
+
+**Block size.** A block reaches another node as one P2P message, both when its proposer broadcasts it and when it is served to a node that is catching up, and a message carries at most 1 MiB (1 048 576 bytes). A block above that size can be stored by the node that built it and by no other. The proposer therefore MUST keep the serialization of its block within one message **once every validator of the committed order has signed it**: while it fills the block it counts, besides what the block already holds, a score entry (60 bytes) and a signature entry at its largest (47 + 4627 bytes) for each validator. Within that limit:
+
+- transactions taken from the mempool fill the block up to 1 MiB less the larger of 262 144 bytes (a quarter of the limit) and what the block still gains; one that does not fit stays in the mempool for the next block, and one that is above that budget even in a block that holds nothing else is dropped;
+- bridge mints, admin transactions and validator JOIN and EVICT entries may also use the room the mempool leaves, up to the limit; one that does not fit stays pending for a later block. Bridge mints and admin transactions enter in the order they were queued, and the first that does not fit ends the pass, so that none overtakes one it depends on;
+- a finished block that would not fit is discarded before it is stored or broadcast.
+
+A proposal that reaches its close with no transaction and no JOIN or EVICT entry in it is abandoned: no empty block is built, and the height stays free for the next proposal.
+
+This is a rule for proposers. It is not yet a rule of acceptance: a node does not reject a block it received because of its size (a block that arrives over P2P is at most one message by construction).
+
+**Limit of this rule.** Each validator takes 4 734 bytes of a block (60 + 47 + 4627). From 56 validators that is more than the fixed quarter, and the mempool shares with the protocol's entries what the signatures leave; from 222 validators nothing fits in a block. A validator set of that size needs a larger message or another way of carrying signatures, which this version does not define.
 
 ### 4.5 Reorganization of v12 blocks
 
@@ -308,3 +320,4 @@ Soak telemetry is archived in the project's operational records (`v7_soak_archiv
 - **v1.0.0 (2026-05-09)** — Initial draft. Hierarchical fork-choice rule (quorum → sig count → hash); 10-block reorg depth limit; UTXO delta storage; transaction-category rollback semantics; no slashing for v7.x.
 - **v1.0.1 (2026-05-12)** — §6 UTXO delta storage format corrected (F8-12 from `AUDIT_2026-05-09_v8_pre_mainnet_delta.md`). v1.0.0 described a generic `u16 key_len + key string` encoding that was unimplementable as written and did not match the deployed serialization. v1.0.1 documents the actual structured layout (`u8[64] prev_tx_hash + u32 output_index` per spent; `u8[64] tx_hash + u32 output_index + u8[32] owner_addr + u64 amount` per created). §6.1 split out and clarifies that delta-write is now genuinely atomic with the block via a single `rocksdb_writebatch` (F8-1, fixed in `mxd_store_block`).
 - **v1.1.0 (2026-12-03)** — Protocol v12. §4.5 notes: a block is its hash and its transactions; not evaluated is not invalid; queues follow the chain. §4.4 block application: transactions validated in order against a view of the state left by the parent, block and state changes written in one batch. §4.5 reorganization of v12 blocks: fork choice at the first blocks of the two branches (branch length before the hash tie-break), validation of the whole branch, all or nothing. §6.3 undo records (before-images of what a block really changed) replace byte-extracted deltas for v12 blocks. §7.1 checkpoints, reorganization floor and start-up checks; on mainnet and devnets a pre-v12 block is stored only if its hash and roots are those of its content.
+- **v1.1.1 (2026-12-26)** — §4.4 block size: a proposer keeps its block within one P2P message (1 MiB) once every validator of the committed order has signed it; mempool transactions that do not fit wait for the next block, bridge mints and admin transactions enter in queue order, a finished block that would not fit is discarded before it is stored, and a proposal left with nothing in it builds no empty block. A rule for proposers, not yet one of acceptance. No change to the block format or to what a node accepts.

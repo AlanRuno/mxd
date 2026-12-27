@@ -1,5 +1,6 @@
 #include "../include/mxd_block_proposer.h"
 #include "../include/mxd_blockchain.h"
+#include "../include/mxd_blockchain_db.h"
 #include "../include/mxd_logging.h"
 #include "../include/mxd_serialize.h"
 #include "../include/mxd_transaction.h"
@@ -8,12 +9,8 @@
 #include <sys/time.h>
 #include <pthread.h>
 
-// Helper function to serialize a transaction for block storage
-// Returns allocated buffer that must be freed by caller, or NULL on error
-static uint8_t* serialize_transaction_for_block(const mxd_transaction_t* tx, size_t* out_len) {
-    if (!tx || !out_len) return NULL;
-    
-    // Calculate total size needed
+// Bytes serialize_transaction_for_block produces for `tx`.
+static size_t transaction_block_size(const mxd_transaction_t* tx) {
     size_t size = 0;
     size += 4;  // version (u32)
     size += 4;  // chain_id (u32) — NEW per MXD-04 §3.1
@@ -40,7 +37,17 @@ static uint8_t* serialize_transaction_for_block(const mxd_transaction_t* tx, siz
         size += 32;  // recipient_addr (addr32)
         size += 8;   // amount (u64)
     }
-    
+
+    return size;
+}
+
+// Helper function to serialize a transaction for block storage
+// Returns allocated buffer that must be freed by caller, or NULL on error
+static uint8_t* serialize_transaction_for_block(const mxd_transaction_t* tx, size_t* out_len) {
+    if (!tx || !out_len) return NULL;
+
+    size_t size = transaction_block_size(tx);
+
     uint8_t* buffer = malloc(size);
     if (!buffer) return NULL;
     
@@ -98,6 +105,73 @@ static void reset_block_outpoints(void) {
     block_outpoint_capacity = 0;
 }
 
+// Validators that sign the block being built (mxd_set_block_validators).
+static uint32_t block_validators = 0;
+
+void mxd_set_block_validators(uint32_t validators) {
+    block_validators = validators;
+}
+
+uint32_t mxd_get_block_validators(void) {
+    return block_validators;
+}
+
+size_t mxd_block_bytes_still_to_come(const mxd_block_t *block, uint32_t validators) {
+    if (!block) {
+        return 0;
+    }
+    size_t pending = 0;
+    // The scores are computed when the block closes.
+    if (!block->validator_scores || block->validator_scores_count == 0) {
+        pending += (size_t)validators * MXD_BLOCK_SCORE_ENTRY_SIZE;
+    }
+    if (validators > block->validation_count) {
+        pending += (size_t)(validators - block->validation_count) *
+                   (MXD_BLOCK_SIGNATURE_ENTRY_OVERHEAD + MXD_SIGNATURE_MAX);
+    }
+    return pending;
+}
+
+int mxd_block_fits_message(const mxd_block_t *block, uint32_t validators) {
+    if (!block) {
+        return 0;
+    }
+    size_t used = mxd_block_serialized_size(block);
+    size_t pending = mxd_block_bytes_still_to_come(block, validators);
+    return used <= MXD_MAX_BLOCK_BYTES && pending <= MXD_MAX_BLOCK_BYTES - used;
+}
+
+// Bytes `block` can still take while keeping `headroom` free, and at least
+// what it still gains.
+static size_t block_room(const mxd_block_t *block, size_t headroom) {
+    size_t used = mxd_block_serialized_size(block);
+    size_t keep = mxd_block_bytes_still_to_come(block, block_validators);
+    if (keep < headroom) {
+        keep = headroom;
+    }
+    if (used > MXD_MAX_BLOCK_BYTES || keep > MXD_MAX_BLOCK_BYTES - used) {
+        return 0;
+    }
+    return MXD_MAX_BLOCK_BYTES - used - keep;
+}
+
+// Bytes the mempool transactions of one block may add up to: the room of the
+// block being built if it held no transaction and no validator entry.
+static size_t mempool_room_of_empty_block(const mxd_block_t *block) {
+    mxd_block_t bare = *block;
+    bare.transaction_count = 0;
+    bare.rapid_membership_count = 0;
+    bare.rapid_eviction_count = 0;
+    return block_room(&bare, MXD_BLOCK_PROTOCOL_HEADROOM);
+}
+
+int mxd_block_has_room(size_t extra_bytes) {
+    if (!proposer_state.is_proposing || !proposer_state.current_block) {
+        return 0;
+    }
+    return extra_bytes <= block_room(proposer_state.current_block, 0);
+}
+
 static uint64_t get_current_time_ms(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -128,7 +202,8 @@ int mxd_start_block_proposal(const uint8_t prev_hash[64], uint32_t height) {
         mxd_stop_block_proposal();
     }
     reset_block_outpoints();
-    
+    block_validators = 0;
+
     proposer_state.current_block = malloc(sizeof(mxd_block_t));
     if (!proposer_state.current_block) {
         MXD_LOG_ERROR("proposer", "Failed to allocate memory for new block");
@@ -168,16 +243,24 @@ int mxd_add_transaction_to_block(const mxd_transaction_t* tx) {
         MXD_LOG_ERROR("proposer", "Failed to serialize transaction for block");
         return -1;
     }
-    
+
+    // Whoever calls, the block stays within what one message carries.
+    if (MXD_BLOCK_TRANSACTION_OVERHEAD + tx_data_len > block_room(proposer_state.current_block, 0)) {
+        MXD_LOG_WARN("proposer", "Block at height %u has no room for a transaction of %zu bytes",
+                     proposer_state.current_block->height, tx_data_len);
+        free(tx_data);
+        return -1;
+    }
+
     // Add the serialized transaction to the block
     int result = mxd_add_transaction(proposer_state.current_block, tx_data, tx_data_len);
     free(tx_data);
-    
+
     if (result != 0) {
         MXD_LOG_ERROR("proposer", "Failed to add transaction to block");
         return -1;
     }
-    
+
     MXD_LOG_DEBUG("proposer", "Transaction added to block");
     return 0;
 }
@@ -192,6 +275,18 @@ int mxd_include_transaction_in_block(mxd_transaction_t* tx) {
     // the mempool.
     if (tx->is_coinbase || tx->input_count == 0) {
         return MXD_INCLUDE_INVALID;
+    }
+
+    // Room comes first: it is cheap to check, and a block larger than one
+    // message can be stored by its proposer and sent to nobody. What does not
+    // fit now is left for the next block; what could not fit in a block of
+    // its own is not kept waiting.
+    size_t needed = MXD_BLOCK_TRANSACTION_OVERHEAD + transaction_block_size(tx);
+    if (needed > mempool_room_of_empty_block(proposer_state.current_block)) {
+        return MXD_INCLUDE_TOO_LARGE;
+    }
+    if (needed > block_room(proposer_state.current_block, MXD_BLOCK_PROTOCOL_HEADROOM)) {
+        return MXD_INCLUDE_NO_ROOM;
     }
 
     // The block stores tx_hash and every node keys the created outputs on it,
@@ -260,6 +355,13 @@ int mxd_add_transaction_v3_to_block(const mxd_transaction_v3_t* tx) {
     if (!tx_data) {
         MXD_LOG_ERROR("proposer", "Failed to serialize v3 transaction for block");
         return -1;
+    }
+
+    // Protocol entries may use the headroom mempool transactions leave, but
+    // the block must still fit in one message once it is signed.
+    if (MXD_BLOCK_TRANSACTION_OVERHEAD + tx_data_len > block_room(proposer_state.current_block, 0)) {
+        free(tx_data);
+        return MXD_INCLUDE_NO_ROOM;
     }
 
     // Add the serialized transaction to the block

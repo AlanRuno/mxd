@@ -10,7 +10,64 @@ implementation. Wire-format and consensus rules follow their own per-spec
 versioning (see each `MXD-XX` document's change log). Repository-level
 versions track the C library and tooling as a whole.
 
-## [Unreleased]
+## [0.5.1] — Blocks that fit one P2P message, block sync under a lock
+
+The code behind the five mainnet validators since 2026-12-27. No consensus rule, wire
+format or acceptance rule changes: a v0.5.0 node follows the same chain and validators can
+be upgraded one at a time. This release closes the two issues listed under Security, which
+affect v0.5.0 and earlier. The first is closed on a network once every validator runs this
+release: a proposer still on v0.5.0 can still build a block too large to send.
+
+### Fixed
+
+- **A block that could not be sent was logged as sent (`src/mxd_validation_handler.c`,
+  `src/mxd_blockchain_db.c`):** the reply to `GET_BLOCKS` ignored the result of the send and
+  logged "Sent block" either way. It now logs the failure, and the broadcast of a block
+  above the message limit fails at once instead of after three attempts.
+- **A proposal left with nothing in it was closed as an empty block
+  (`src/blockchain/mxd_rsc.c`):** a proposal starts because work is pending, and it was
+  abandoned only when the entries it held were dropped at the close. One whose pending work
+  never entered the block is now abandoned as well, and the height stays free.
+- **Bridge mints kept their order only by chance (`src/blockchain/mxd_rsc.c`,
+  `src/mxd_transaction.c`):** the proposer took pending mints and admin transactions out of
+  the queue before it knew they would enter the block, and put back at the end the ones
+  that did not. They now stay in the queue until they are in the block and enter in the
+  order they were queued, so a mint cannot overtake the admin transaction it depends on.
+
+### Security
+
+- **A block larger than one P2P message was stored by its proposer and could not be sent
+  (`src/mxd_block_proposer.c`, `src/blockchain/mxd_rsc.c`, `src/mxd_blockchain_db.c`):**
+  nothing limited the size of a block, while a P2P message carries at most 1 MiB. With more
+  than that waiting in the mempool, the proposer put all of it into one block, stored the
+  block as its tip and could not broadcast it; the next proposer did the same, and the
+  validators were left on different tips that could not be transferred between them. Valid
+  payments sent to `POST /transaction` were enough. The proposer now keeps its block within
+  one message once every validator has signed it: mempool transactions fill it up to three
+  quarters of the limit (less when the signatures of the validator set need more room), what
+  does not fit waits for the next block, bridge mints and validator JOIN and EVICT entries
+  may use the room that is left, and a finished block that would not fit is discarded before
+  it is stored (MXD-CONS-02 §4.4). A transaction above the budget of a whole block (about
+  786 kB; a request to `POST /transaction` is at most 128 kB) is dropped by the proposer instead of
+  being included. No consensus rule changes: a node of v0.5.0 accepts the blocks built this
+  way, so validators can be upgraded one at a time. Affects v0.5.0 and earlier. Test:
+  `tests/test_block_size_budget.c`. Reported privately by **nonbangkok** on 2026-12-26.
+- **A block from a peer could be written into freed memory (`src/mxd_blockchain_sync.c`):**
+  the block sync asks its peers for a block and waits for the answer in a buffer of its own.
+  The threads that receive blocks shared the pointer to that buffer with the thread that
+  asks, and no lock guarded it. For a block of another height they put the pointer aside,
+  handled the block as unsolicited and put the pointer back. When the request ended in
+  between, its buffer was freed, the pointer that was put back led to freed memory, and the
+  next block of the requested height was copied there before anything in it was checked. A
+  peer that completes the handshake could bring this about on purpose, by reporting a
+  height above the real one and sending large blocks while the node waited; in the
+  reporter's tests the node crashed. The state of the request is now kept under a lock,
+  nothing keeps a copy of the pointer outside it, and a block is placed in the buffer only
+  once the request is seen, under that lock, to be still waiting for a block of that height.
+  No consensus rule changes. It takes the P2P port: a network whose validators accept P2P
+  connections only from each other is not exposed to outsiders. Affects v0.5.0 and earlier.
+  Test: `tests/test_sync_pending_blocks.c`. Reported privately by **nonbangkok** on
+  2026-12-26.
 
 ## [0.5.0] — Protocol v12, validated transaction and block acceptance
 

@@ -552,8 +552,14 @@ void mxd_validation_message_handler(const char *address, uint16_t port,
                     size_t block_data_len = 0;
 
                     if (mxd_serialize_block_for_network(&block, &block_data, &block_data_len) == 0 && block_data) {
-                        mxd_send_message(address, port, MXD_MSG_BLOCKS, block_data, block_data_len);
-                        MXD_LOG_INFO("validation", "Sent block at height %u (size=%zu bytes)", h, block_data_len);
+                        if (mxd_send_message(address, port, MXD_MSG_BLOCKS, block_data, block_data_len) == 0) {
+                            MXD_LOG_INFO("validation", "Sent block at height %u (size=%zu bytes)", h, block_data_len);
+                        } else if (block_data_len > MXD_MAX_MESSAGE_SIZE) {
+                            MXD_LOG_ERROR("validation", "Block at height %u is %zu bytes, above the %d-byte message limit; it cannot be served to any peer",
+                                          h, block_data_len, MXD_MAX_MESSAGE_SIZE);
+                        } else {
+                            MXD_LOG_WARN("validation", "Could not send block at height %u (size=%zu bytes)", h, block_data_len);
+                        }
                         free(block_data);
                     } else {
                         MXD_LOG_ERROR("validation", "Failed to serialize block at height %u", h);

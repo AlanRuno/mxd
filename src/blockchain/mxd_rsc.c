@@ -3855,6 +3855,12 @@ static uint32_t own_block_retry_count = 0;
 // fail is gone or new work arrived that only this node holds.
 static uint64_t own_block_rearm_ms = 60000;
 static uint64_t own_block_retry_since_ms = 0;
+// Set when a pass over the mempool added nothing to the open proposal because
+// the block has no room left: the mempool is not read again for that block.
+static int proposal_mempool_done = 0;
+// Set when the entry at the head of the queue of mints did not fit in the
+// open proposal: the queue is not read again for that block.
+static int proposal_mints_done = 0;
 
 /* Test hook: the delay after which a node that used up its retries at a
  * height may propose there again. */
@@ -4275,6 +4281,17 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
 
         last_proposed_height = next_height;
         uint64_t parent_timestamp = latest_block.timestamp;
+        // The block must still fit in one message once every validator has
+        // signed it and it carries a score entry for each of them. Their
+        // number is the table's, or that of the entries the parent commits
+        // when those are more.
+        {
+            uint32_t committed = latest_block.validator_scores_count + latest_block.rapid_membership_count;
+            uint32_t in_table = (uint32_t)table->count;
+            mxd_set_block_validators(in_table > committed ? in_table : committed);
+        }
+        proposal_mempool_done = 0;
+        proposal_mints_done = 0;
         mxd_free_block(&latest_block);
 
         MXD_LOG_INFO("rsc", "Started block proposal for height %u", next_height);
@@ -4290,7 +4307,7 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
     // If we have an active proposal, try to add transactions from mempool
     if (current_block && !current_block->transaction_set_frozen) {
         size_t mempool_size = mxd_get_mempool_size();
-        if (mempool_size > 0) {
+        if (mempool_size > 0 && !proposal_mempool_done) {
             // Add up to 100 transactions per tick
             size_t max_txs = mempool_size < 100 ? mempool_size : 100;
             mxd_transaction_t *pending_txs = calloc(max_txs, sizeof(mxd_transaction_t));
@@ -4298,16 +4315,24 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
                 size_t tx_count = max_txs;
                 if (mxd_get_priority_transactions(pending_txs, &tx_count, 0) == 0 && tx_count > 0) {
                     MXD_LOG_INFO("rsc", "Adding %zu transactions from mempool to block", tx_count);
+                    size_t added = 0;
+                    size_t left_for_next = 0;
                     for (size_t i = 0; i < tx_count; i++) {
-                        // Each candidate is re-checked against the current state
-                        // and against what the block already spends; tx_hash is
-                        // canonical on return when the transaction was examined.
+                        // Each candidate must fit in the block and is re-checked
+                        // against the current state and against what the block
+                        // already spends; tx_hash is canonical on return when
+                        // the transaction was examined.
                         int included = mxd_include_transaction_in_block(&pending_txs[i]);
                         if (included == MXD_INCLUDE_OK) {
                             // Remove from mempool after successful inclusion
                             mxd_remove_from_mempool(pending_txs[i].tx_hash);
                             MXD_LOG_DEBUG("rsc", "Added transaction %zu to block", i);
-                        } else if (included == MXD_INCLUDE_INVALID || included == MXD_INCLUDE_CONFLICT) {
+                            added++;
+                        } else if (included == MXD_INCLUDE_NO_ROOM) {
+                            // Stays in the mempool: the next block takes it.
+                            left_for_next++;
+                        } else if (included == MXD_INCLUDE_INVALID || included == MXD_INCLUDE_CONFLICT ||
+                                   included == MXD_INCLUDE_TOO_LARGE) {
                             // Not includable now and not later either: drop it so
                             // it does not come back on every tick.
                             uint8_t canonical_hash[64];
@@ -4317,34 +4342,62 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
                             MXD_LOG_WARN("rsc", "Mempool transaction %zu left out of the block and dropped: %s", i,
                                          included == MXD_INCLUDE_INVALID
                                              ? "it no longer validates"
-                                             : "an input is already spent by a transaction in this block");
+                                             : included == MXD_INCLUDE_CONFLICT
+                                                   ? "an input is already spent by a transaction in this block"
+                                                   : "it is larger than the transactions of a whole block may be");
                         } else {
                             MXD_LOG_WARN("rsc", "Failed to add transaction %zu to block", i);
                         }
                         mxd_free_transaction(&pending_txs[i]);
+                    }
+                    if (left_for_next > 0 && added == 0) {
+                        // Nothing of what waits fits any more. The block is
+                        // closed with what it holds; the rest goes into the
+                        // next one.
+                        proposal_mempool_done = 1;
+                        MXD_LOG_INFO("rsc", "Block %u has no room for %zu more mempool transaction(s) (%zu bytes used); they wait for the next block",
+                                     current_block->height, left_for_next,
+                                     mxd_block_serialized_size(current_block));
                     }
                 }
                 free(pending_txs);
             }
         }
 
-        // Add pending bridge mint v3 transactions to block
+        // Add pending bridge mint v3 transactions to block. They enter in
+        // queue order, and an entry leaves the queue only once it is in the
+        // block: the first one the block has no room for ends the pass and
+        // keeps its place, so no entry overtakes one it may depend on (a
+        // mint queued behind the admin transaction that authorizes it) and
+        // none is lost on the way back to a queue that filled up meanwhile.
         {
             size_t bridge_count = mxd_pending_bridge_count();
-            if (bridge_count > 0) {
+            if (bridge_count > 0 && !proposal_mints_done) {
                 size_t max_bridge = bridge_count < 16 ? bridge_count : 16;
                 mxd_transaction_v3_t *bridge_txs = calloc(max_bridge, sizeof(mxd_transaction_v3_t));
                 if (bridge_txs) {
-                    size_t dequeued = 0;
-                    if (mxd_dequeue_bridge_mints(bridge_txs, max_bridge, &dequeued) == 0 && dequeued > 0) {
-                        MXD_LOG_INFO("rsc", "Adding %zu bridge mint transactions to block", dequeued);
-                        for (size_t i = 0; i < dequeued; i++) {
-                            if (mxd_add_transaction_v3_to_block(&bridge_txs[i]) == 0) {
+                    size_t peeked = 0;
+                    if (mxd_peek_bridge_mints(bridge_txs, max_bridge, &peeked) == 0 && peeked > 0) {
+                        MXD_LOG_INFO("rsc", "Adding up to %zu bridge mint transactions to block", peeked);
+                        for (size_t i = 0; i < peeked; i++) {
+                            int mint_added = mxd_add_transaction_v3_to_block(&bridge_txs[i]);
+                            if (mint_added == 0) {
+                                mxd_pending_bridge_remove(&bridge_txs[i]);
                                 MXD_LOG_INFO("rsc", "Bridge mint tx added to block");
+                            } else if (mint_added == MXD_INCLUDE_NO_ROOM) {
+                                proposal_mints_done = 1;
+                                MXD_LOG_INFO("rsc", "Block %u has no room for more bridge mint txs (%zu bytes used); they wait for the next block",
+                                             current_block->height, mxd_block_serialized_size(current_block));
+                                break;
                             } else {
+                                // Not a matter of room: it goes to the back of
+                                // the queue so that it does not hold the rest.
                                 MXD_LOG_WARN("rsc", "Failed to add bridge mint tx to block, re-queueing");
+                                mxd_pending_bridge_remove(&bridge_txs[i]);
                                 mxd_queue_bridge_mint(&bridge_txs[i]);
                             }
+                        }
+                        for (size_t i = 0; i < peeked; i++) {
                             mxd_free_transaction_v3(&bridge_txs[i]);
                         }
                     }
@@ -4377,6 +4430,13 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
                 }
 
                 if (already_validator) {
+                    continue;
+                }
+
+                // An entry the block has no room for stays pending and goes
+                // into a later block.
+                if (!mxd_block_has_room((size_t)MXD_BLOCK_MEMBERSHIP_ENTRY_OVERHEAD +
+                                        requests[i].public_key_length + requests[i].signature_length)) {
                     continue;
                 }
 
@@ -4466,6 +4526,12 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
                     uint32_t projected = (uint32_t)table->count - distinct_targets;
                     if (projected < 4) {
                         MXD_LOG_WARN("rsc", "EVICT skipped: 4-validator floor (projected=%u)", projected);
+                        continue;
+                    }
+                    /* An entry the block has no room for stays pending and
+                     * goes into a later block. */
+                    if (!mxd_block_has_room((size_t)MXD_BLOCK_EVICTION_ENTRY_OVERHEAD +
+                                            evicts[i].evictor_public_key_length + evicts[i].signature_length)) {
                         continue;
                     }
                     if (mxd_append_eviction_entry(current_block,
@@ -4563,14 +4629,18 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
             if (pruned > 0) {
                 MXD_LOG_WARN("rsc", "Dropped %d transaction(s) or validator entries that are not valid in block %u before closing it",
                              pruned, current_block->height);
-                if (current_block->transaction_count == 0 &&
-                    current_block->rapid_membership_count == 0 &&
-                    current_block->rapid_eviction_count == 0) {
-                    MXD_LOG_WARN("rsc", "Nothing valid is left for block %u; abandoning the proposal",
-                                 current_block->height);
-                    abandoned_empty = 1;
-                    goto block_finalize_cleanup;
-                }
+            }
+            // A proposal starts because work is pending. If none of it is in
+            // the block when it closes (pruned here, or refused before it
+            // entered: a transaction larger than a block may carry), there is
+            // no block to propose.
+            if (current_block->transaction_count == 0 &&
+                current_block->rapid_membership_count == 0 &&
+                current_block->rapid_eviction_count == 0) {
+                MXD_LOG_WARN("rsc", "Nothing valid is left for block %u; abandoning the proposal",
+                             current_block->height);
+                abandoned_empty = 1;
+                goto block_finalize_cleanup;
             }
         }
 
@@ -4638,6 +4708,17 @@ int mxd_consensus_tick(mxd_rapid_table_t *table, const uint8_t *local_address,
                 MXD_LOG_ERROR("rsc", "Failed to add proposer signature to block");
                 goto block_finalize_cleanup;
             }
+        }
+
+        // A block larger than one message can be stored here and nowhere
+        // else: it cannot be broadcast, and it cannot be served to a node
+        // that asks for it. The proposer keeps room for this while it fills
+        // the block; this is the check on the finished block, with the
+        // signatures still to come counted in.
+        if (!mxd_block_fits_message(current_block, mxd_get_block_validators())) {
+            MXD_LOG_ERROR("rsc", "Own block at height %u is %zu bytes and would not fit in one %d-byte message once signed; discarding it (not stored, not broadcast)",
+                          current_block->height, mxd_block_serialized_size(current_block), MXD_MAX_BLOCK_BYTES);
+            goto block_finalize_cleanup;
         }
 
         // v12: the proposer's own block goes through the same door as every

@@ -430,6 +430,12 @@ int mxd_queue_bridge_mint(const mxd_transaction_v3_t *tx);
 // Dequeue up to max_count pending bridge mints (caller must free via mxd_free_transaction_v3)
 int mxd_dequeue_bridge_mints(mxd_transaction_v3_t *out, size_t max_count, size_t *out_count);
 
+// Copy the first max_count pending entries, oldest first, and leave them in
+// the queue (caller must free each copy via mxd_free_transaction_v3). An entry
+// is then taken out with mxd_pending_bridge_remove once it is in a block, so
+// one the block has no room for keeps its place at the head of the queue.
+int mxd_peek_bridge_mints(mxd_transaction_v3_t *out, size_t max_count, size_t *out_count);
+
 // Get number of pending bridge mints
 size_t mxd_pending_bridge_count(void);
 

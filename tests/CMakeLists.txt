@@ -311,6 +311,39 @@ target_link_libraries(mxd_proposer_inclusion_tests
 add_test(NAME proposer_inclusion_tests COMMAND mxd_proposer_inclusion_tests)
 set_tests_properties(proposer_inclusion_tests PROPERTIES TIMEOUT 120 ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
 
+# Proposer: a block is never built larger than one P2P message carries once
+# every validator has signed it; mempool transactions that do not fit wait for
+# the next block (drives the real tick with ML-DSA-87 sized payments).
+add_executable(mxd_block_size_budget_tests
+    test_block_size_budget.c
+)
+
+target_link_libraries(mxd_block_size_budget_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+)
+
+add_test(NAME block_size_budget_tests COMMAND mxd_block_size_budget_tests)
+set_tests_properties(block_size_budget_tests PROPERTIES TIMEOUT 300 ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
+# Block sync: a block received from a peer is placed in the buffer of a block
+# request only while that request waits, and never in one that has ended
+# (threads that send blocks against requests that begin, end and are freed).
+add_executable(mxd_sync_pending_blocks_tests
+    test_sync_pending_blocks.c
+)
+
+target_link_libraries(mxd_sync_pending_blocks_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+    pthread
+)
+
+add_test(NAME sync_pending_blocks_tests COMMAND mxd_sync_pending_blocks_tests)
+set_tests_properties(sync_pending_blocks_tests PROPERTIES TIMEOUT 300 ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
 # Mempool policy: one pending spender per output, expiry after
 # MXD_MEMPOOL_MAX_AGE_SEC (driven by the consensus tick), and entries that
 # leave the mempool release all their memory.

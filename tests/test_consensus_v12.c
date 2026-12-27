@@ -470,6 +470,10 @@ static void test_transaction_root(void) {
 /* Section C fixtures: NV validators with committed scores, plus one identity
  * (V[NV]) whose key is registered but which no block commits as a validator. */
 extern void mxd_handle_blocks_response(const uint8_t *data, size_t data_len, uint32_t block_index);
+/* The block request of the sync (src/mxd_blockchain_sync.c); no header declares them. */
+extern int mxd_sync_request_begin(mxd_block_t *blocks, uint32_t count,
+                                  uint32_t start_height, uint32_t end_height);
+extern uint32_t mxd_sync_request_end(const mxd_block_t *blocks);
 
 #define NV 5
 typedef struct {
@@ -775,16 +779,25 @@ static void test_authentication(void) {
     mxd_free_transaction(&mint);
     mxd_free_block(&inject);
 
-    /* The honest block goes in through the unsolicited path. */
+    /* The honest block goes in through the unsolicited path. It does so while
+     * the sync waits for the block of another height: a block that no request
+     * asked for is still handled, and the request is left as it was. */
     mxd_block_t tip;
     new_block(&tip, gen, 1, MXD_PROTOCOL_VERSION_12, primary->addr);
     seal(&tip);
     sign_next(&tip, primary, T0);
     wire = NULL; wire_len = 0;
     CHECK(mxd_serialize_block_for_network(&tip, &wire, &wire_len) == 0, "serialize block");
+    mxd_block_t *asked = calloc(1, sizeof(mxd_block_t));
+    mxd_block_t nothing;
+    memset(&nothing, 0, sizeof(nothing));
+    CHECK(asked != NULL && mxd_sync_request_begin(asked, 1, 40, 40) == 0, "a request waits for the block of height 40");
     mxd_handle_blocks_response(wire, wire_len, 0);
     free(wire);
     CHECK(chain_count() == 2, "unsolicited path: the honest block became the tip");
+    CHECK(memcmp(asked, &nothing, sizeof(nothing)) == 0, "the request that waited was not given a block it did not ask for");
+    CHECK(mxd_sync_request_end(asked) == 0, "and it ends with nothing received");
+    free(asked);
     CHECK(mxd_block_is_canonical(&tip) == 1, "it is the block of the chain at height 1");
     CHECK(mxd_block_is_canonical(&fb) == 0, "a block that never entered the chain is not");
 

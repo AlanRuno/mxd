@@ -117,13 +117,13 @@ static int deserialize_eviction_entry(mxd_rapid_eviction_entry_t *entry,
     return 0;
 }
 
-static int serialize_block(const mxd_block_t *block, uint8_t **data, size_t *data_len) {
-    if (!block || !data || !data_len) {
-        return -1;
+size_t mxd_block_serialized_size(const mxd_block_t *block) {
+    if (!block) {
+        return 0;
     }
 
     size_t size = 0;
-    
+
     size += sizeof(uint32_t);  // version
     size += 64;                // prev_block_hash
     size += 64;                // merkle_root
@@ -148,15 +148,16 @@ static int serialize_block(const mxd_block_t *block, uint8_t **data, size_t *dat
     // v6: validator_id widened to 32 bytes (addr32)
     if (block->validation_count > 0 && block->validation_chain) {
         for (uint32_t i = 0; i < block->validation_count; i++) {
-            size += 32 + 8 + 1 + 2 + block->validation_chain[i].signature_length + 4;
+            size += MXD_BLOCK_SIGNATURE_ENTRY_OVERHEAD + block->validation_chain[i].signature_length;
         }
     }
 
     // v6: node_address in rapid_membership_entries widened to 32 bytes (addr32).
     if (block->rapid_membership_count > 0 && block->rapid_membership_entries) {
         for (uint32_t i = 0; i < block->rapid_membership_count; i++) {
-            size += 32 + 8 + 1 + 2 + block->rapid_membership_entries[i].public_key_length +
-                    2 + block->rapid_membership_entries[i].signature_length;
+            size += MXD_BLOCK_MEMBERSHIP_ENTRY_OVERHEAD +
+                    block->rapid_membership_entries[i].public_key_length +
+                    block->rapid_membership_entries[i].signature_length;
         }
     }
 
@@ -167,9 +168,9 @@ static int serialize_block(const mxd_block_t *block, uint8_t **data, size_t *dat
         size += sizeof(uint32_t);  // rapid_eviction_count
         if (block->rapid_eviction_count > 0 && block->rapid_eviction_entries) {
             for (uint32_t i = 0; i < block->rapid_eviction_count; i++) {
-                size += 32 + 32 + 8 + 1 + 2 +
+                size += MXD_BLOCK_EVICTION_ENTRY_OVERHEAD +
                         block->rapid_eviction_entries[i].evictor_public_key_length +
-                        2 + block->rapid_eviction_entries[i].signature_length;
+                        block->rapid_eviction_entries[i].signature_length;
             }
         }
     }
@@ -181,7 +182,7 @@ static int serialize_block(const mxd_block_t *block, uint8_t **data, size_t *dat
     if (block->version >= 4) {
         size += sizeof(uint32_t);  // validator_scores_count
         if (block->validator_scores_count > 0 && block->validator_scores) {
-            size_t entry_size = (block->version >= 6) ? 60 : 48;
+            size_t entry_size = (block->version >= 6) ? MXD_BLOCK_SCORE_ENTRY_SIZE : 48;
             size += block->validator_scores_count * entry_size;
         }
     }
@@ -197,10 +198,20 @@ static int serialize_block(const mxd_block_t *block, uint8_t **data, size_t *dat
     size += sizeof(uint32_t);  // transaction_count
     if (block->transaction_count > 0 && block->transactions) {
         for (uint32_t i = 0; i < block->transaction_count; i++) {
-            size += sizeof(uint32_t);  // transaction length
-            size += block->transactions[i].length;  // transaction data
+            size += MXD_BLOCK_TRANSACTION_OVERHEAD;  // transaction length
+            size += block->transactions[i].length;   // transaction data
         }
     }
+
+    return size;
+}
+
+static int serialize_block(const mxd_block_t *block, uint8_t **data, size_t *data_len) {
+    if (!block || !data || !data_len) {
+        return -1;
+    }
+
+    size_t size = mxd_block_serialized_size(block);
 
     *data = malloc(size);
     if (!*data) {
@@ -2507,6 +2518,15 @@ int mxd_broadcast_block(const mxd_block_t *block) {
 
     if (serialize_block(block, &data, &data_len) != 0) {
         MXD_LOG_ERROR("db", "Failed to serialize block for broadcast");
+        return -1;
+    }
+
+    // A block travels as one message. One that does not fit will not fit on a
+    // second attempt either.
+    if (data_len > MXD_MAX_MESSAGE_SIZE) {
+        MXD_LOG_ERROR("db", "Block at height %u is %zu bytes, above the %d-byte message limit; it cannot be sent to any peer",
+                      block->height, data_len, MXD_MAX_MESSAGE_SIZE);
+        free(data);
         return -1;
     }
 

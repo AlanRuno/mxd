@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | **Status** | Draft |
-| **Version** | 1.3.0 |
+| **Version** | 1.3.1 |
 | **Created** | 2026-04-26 |
-| **Updated** | 2026-12-03 |
+| **Updated** | 2026-12-26 |
 | **Author(s)** | MXD Project |
 | **Requires** | — |
 
@@ -48,7 +48,7 @@ Every spec carries one of:
 | MXD-06 | P2P Handshake | Draft | 1.0.0 | Wire format and challenge protocol for the node-to-node handshake. Signed payload uses `"MXD-P2P-V1\0"` domain tag (84 bytes total = tag + challenge + ts + algo_id + addr32). Handshake protocol_version is `6` after v7 cutover. |
 | MXD-API-01 | Bridge Oracle Attestation | Draft | 1.1.0 | HTTP request format and signed-message canonical bytes for the `/bridge/submit` BSC→MXD attestation pipeline. Canonical message is 220 bytes prefixed with `"MXD-BRG-V1\0"` and an algo_id byte. `mxd_chain_id = SHA-512(genesis_block_hash)[0..31]`. `recipient` is 64-hex addr32 (was 40-hex HASH160 pre-v7). |
 | MXD-CONS-01 | Validator Consensus Signatures | Draft | 1.5.0 | Canonical bytes for validator-side consensus signing: validation-chain entries (`"MXD-CONS-1\0"` + block_hash + chain_hash + ts_be = 147 bytes), validator join/exit requests (`"MXD-VAL-V1\0"` + op_type + addr32 + ts_be = 52 bytes), and genesis announce (`"MXD-CONS-1\0"` + addr32 + pubkey + ts_be). |
-| MXD-CONS-02 | Fork Choice and Reorganization | Draft | 1.1.0 | Hierarchical fork-choice rule (quorum → sig count → lex-smaller block_hash). Per-block UTXO delta storage for clean rollback (atomic with block-write via WriteBatch). 10-block reorg-depth limit; genesis hard-special-cased. Five transaction-category rollback semantics (coinbase / dual-fork / demoted-only / double-spend / dependent graphs). No double-signing slashing in v7.x. |
+| MXD-CONS-02 | Fork Choice and Reorganization | Draft | 1.1.1 | Hierarchical fork-choice rule (quorum → sig count → lex-smaller block_hash). Per-block UTXO delta storage for clean rollback (atomic with block-write via WriteBatch). 10-block reorg-depth limit; genesis hard-special-cased. Five transaction-category rollback semantics (coinbase / dual-fork / demoted-only / double-spend / dependent graphs). No double-signing slashing in v7.x. |
 
 ### Post-quantum sub-track
 
@@ -173,3 +173,4 @@ This table is informative only. The normative source is `include/mxd_protocol_ve
 | 2026-05-12 | 1.1.9 | Round 8 pre-mainnet delta audit follow-ups: **MXD-CONS-02 v1.0.0 → v1.0.1**. §6 UTXO delta storage format corrected to match the deployed structured serialization (`u8[64] prev_tx_hash + u32 output_index` per spent; `u8[64] tx_hash + u32 output_index + u8[32] owner_addr + u64 amount` per created) — v1.0.0's generic key-string format was unimplementable as written (F8-12). §6.1 split out and now correctly describes that delta-write is atomic with block-write via the same `rocksdb_writebatch` in `mxd_store_block` (F8-1, fixed in code as well). Editorial: `mxd_fork_choice.h` header comment quorum-threshold formula corrected from stale `ceil(2/3*N)+1` to `ceil(2N/3)` to match both the spec and the implementation (F8-7). Round-8 CRITICAL "testnet stall" finding withdrawn after live verification: chain is correctly dormant when mempool is empty per `mxd_consensus_tick` by-design behavior; advances within seconds of a tx submission. F8-2/F8-8 (bridge-mint reorg semantics) deferred to bridge re-enable milestone because bridge is disabled in v7.1. Remaining LOW findings (F8-3/4/5/6/9/10/11) tracked as post-mainnet backlog. |
 | 2026-11-04 | 1.2.0 | Block-version registry completed with rows 8–11 (v8 EVICT field, v9 committed-order hygiene, v10 Dilithium5-only JOIN, v11 proposer bound into the block hash + deterministic signer skip). **MXD-CONS-01 1.3.0 → 1.4.0** (§3.5). |
 | 2026-12-03 | 1.3.0 | Block-version registry row 12 (protocol v12: authenticated blocks, transaction validation against a state view, atomic application, validated reorganization, bridge rules in consensus, validator admission list). **MXD-CONS-01 1.4.0 → 1.5.0** (§3.6, §4.3), **MXD-CONS-02 1.0.1 → 1.1.0** (§4.4, §4.5, §6.3, §7.1), **MXD-API-01 1.0.0 → 1.1.0** (§6.2). |
+| 2026-12-26 | 1.3.1 | **MXD-CONS-02 1.1.0 → 1.1.1** (§4.4 block size): a proposer keeps its block within one P2P message once every validator has signed it. A rule for proposers; no change to the block format or to what a node accepts. |

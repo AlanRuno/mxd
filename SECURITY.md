@@ -91,7 +91,9 @@ We thank the following researchers for responsibly disclosed findings:
   over P2P entered blocks without validation, value conservation was not overflow-checked
   when a block was applied, outputs were stored under the unverified `tx_hash` field of the
   wire format, and a node stored the next block a peer sent without verifying its proposer
-  or its signatures; fixed in v0.5.0.
+  or its signatures; fixed in v0.5.0. In v0.5.0 and earlier, nothing limited the size of a
+  block, so a proposer could store a block too large to send to any peer, and the block
+  sync could write a block received from a peer into freed memory; fixed in v0.5.1.
 
 ## Hardening philosophy
 

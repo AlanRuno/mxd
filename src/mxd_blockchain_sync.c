@@ -33,6 +33,14 @@ int mxd_apply_block_transactions(const mxd_block_t *block, int64_t *supply_delta
 void mxd_propagate_supply_forward(uint32_t from_height, uint64_t from_supply);
 static int mxd_sync_block_range(uint32_t start_height, uint32_t end_height);
 
+// The block request that waits for its answer (defined below). The block sync
+// is their only user and no header declares them; the tests declare the ones
+// they drive.
+int mxd_sync_request_begin(mxd_block_t *blocks, uint32_t count,
+                           uint32_t start_height, uint32_t end_height);
+uint32_t mxd_sync_request_received(void);
+uint32_t mxd_sync_request_end(const mxd_block_t *blocks);
+
 // Defined in mxd_mempool.c; used below to drain mempool entries whose txs
 // have been applied in a block (including peer-proposed blocks).
 extern int mxd_remove_from_mempool(const uint8_t tx_hash[64]);
@@ -132,12 +140,18 @@ static int mxd_request_peer_height(const char *address, uint16_t port, uint32_t 
     return -1;
 }
 
-// Callback storage for block responses
+// The block request that is waiting for its answer: one request at a time,
+// for one block. The thread that asks owns the buffer; the threads that
+// receive blocks may place the block in it only while the request is
+// installed. Everything here is read and written under pending_lock, and
+// nothing keeps a copy of the pointer outside it: a request that has ended
+// leaves no way to reach its buffer.
+static pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
 static mxd_block_t *pending_blocks = NULL;
-static volatile uint32_t pending_blocks_received = 0;
-static volatile uint32_t pending_blocks_expected = 0;
-static volatile uint32_t pending_blocks_start_height = 0;
-static volatile uint32_t pending_blocks_end_height = 0;
+static uint32_t pending_blocks_received = 0;
+static uint32_t pending_blocks_expected = 0;
+static uint32_t pending_blocks_start_height = 0;
+static uint32_t pending_blocks_end_height = 0;
 
 // Forward declaration for deserializing blocks from database format
 extern int mxd_deserialize_block_from_network(const uint8_t *data, size_t data_len, mxd_block_t *block);
@@ -172,6 +186,132 @@ static void v12_block_stored(const mxd_block_t *block, int load_scores) {
     mxd_sign_and_broadcast_block(block);
 }
 
+// Install the request for the block of one height. Until the request ends, a
+// block of that height that arrives through mxd_handle_blocks_response is
+// placed in blocks[0], which the caller owns and hands over zeroed. A request
+// holds exactly one block, because a received block always goes to the first
+// entry: `count` has to be 1 and `end_height` equal to `start_height`.
+// Returns 0 when the request is installed, -1 when the arguments are not a
+// request for one block, -2 when another request is still waiting.
+int mxd_sync_request_begin(mxd_block_t *blocks, uint32_t count,
+                           uint32_t start_height, uint32_t end_height) {
+    if (!blocks || count != 1 || start_height != end_height) return -1;
+
+    int installed = -2;
+    pthread_mutex_lock(&pending_lock);
+    if (!pending_blocks) {
+        pending_blocks = blocks;
+        pending_blocks_received = 0;
+        pending_blocks_expected = count;
+        pending_blocks_start_height = start_height;
+        pending_blocks_end_height = end_height;
+        installed = 0;
+    }
+    pthread_mutex_unlock(&pending_lock);
+    return installed;
+}
+
+// How many blocks the request that waits has received so far: 0 or 1.
+uint32_t mxd_sync_request_received(void) {
+    pthread_mutex_lock(&pending_lock);
+    uint32_t received = pending_blocks ? pending_blocks_received : 0;
+    pthread_mutex_unlock(&pending_lock);
+    return received;
+}
+
+// Retire the request that was installed with `blocks` and return how many
+// blocks it received. After it returns nothing writes to `blocks` again, so
+// the caller may read the block and free the buffer. A buffer that is not the
+// one of the request that waits retires nothing.
+uint32_t mxd_sync_request_end(const mxd_block_t *blocks) {
+    uint32_t received = 0;
+    pthread_mutex_lock(&pending_lock);
+    if (blocks && pending_blocks == blocks) {
+        received = pending_blocks_received;
+        pending_blocks = NULL;
+        pending_blocks_received = 0;
+        pending_blocks_expected = 0;
+        pending_blocks_start_height = 0;
+        pending_blocks_end_height = 0;
+    }
+    pthread_mutex_unlock(&pending_lock);
+    return received;
+}
+
+// Offer a received block to the request that is waiting, if there is one.
+// Returns 0 when the block is not for a request, and the caller handles it as
+// an unsolicited block; 1 when it was dealt with here: placed in the buffer of
+// the request, or dropped (the request already has what it asked for, or the
+// block cannot be read).
+static int sync_request_take_block(const uint8_t *data, size_t data_len, uint32_t block_index) {
+    pthread_mutex_lock(&pending_lock);
+    int waiting = (pending_blocks != NULL);
+    int room = waiting && block_index < pending_blocks_expected &&
+               pending_blocks_received < pending_blocks_expected;
+    pthread_mutex_unlock(&pending_lock);
+
+    if (!waiting) return 0;
+    // Only one response per slot: a request that has its blocks takes no more.
+    if (!room) return 1;
+
+    // Read the block outside the lock. It can take long, and the request may
+    // end meanwhile: nothing of the request is touched until the lock is held
+    // again and the request is seen to be still there.
+    mxd_block_t temp_block;
+    memset(&temp_block, 0, sizeof(temp_block));
+
+    if (mxd_deserialize_block_from_network(data, data_len, &temp_block) != 0) {
+        MXD_LOG_ERROR("sync", "Failed to deserialize requested block %u", block_index);
+        return 1;
+    }
+
+    const uint32_t height = temp_block.height;
+    const uint32_t scores = temp_block.validator_scores_count;
+    uint32_t want_start = 0, want_end = 0;
+    enum { NOT_REQUESTED, OUT_OF_RANGE, SLOT_TAKEN, PLACED } outcome;
+
+    pthread_mutex_lock(&pending_lock);
+    if (!pending_blocks) {
+        // The request ended while the block was being read.
+        outcome = NOT_REQUESTED;
+    } else if (height < pending_blocks_start_height || height > pending_blocks_end_height) {
+        // CRITICAL: the height of the block has to be one the request asked
+        // for. Without this check a block broadcast from the chain tip fills
+        // the slot during a sync request and the requested block is missed
+        // for good (a gap in the chain).
+        want_start = pending_blocks_start_height;
+        want_end = pending_blocks_end_height;
+        outcome = OUT_OF_RANGE;
+    } else if (block_index >= pending_blocks_expected ||
+               pending_blocks_received >= pending_blocks_expected) {
+        // Another response filled the slot while this one was being read.
+        outcome = SLOT_TAKEN;
+    } else {
+        memcpy(&pending_blocks[block_index], &temp_block, sizeof(mxd_block_t));
+        pending_blocks_received++;
+        outcome = PLACED;
+    }
+    pthread_mutex_unlock(&pending_lock);
+
+    if (outcome == PLACED) {
+        // temp_block is not freed: its memory now belongs to the request's buffer.
+        MXD_LOG_DEBUG("sync", "Received block %u (height %u, scores=%u)", block_index, height, scores);
+        return 1;
+    }
+
+    mxd_free_block(&temp_block);
+    if (outcome == SLOT_TAKEN) return 1;
+
+    if (outcome == OUT_OF_RANGE) {
+        MXD_LOG_DEBUG("sync", "Received block height %u but expected %u-%u, routing to unsolicited handler",
+                      height, want_start, want_end);
+    } else {
+        MXD_LOG_DEBUG("sync", "The request ended before block height %u was read, routing to unsolicited handler",
+                      height);
+    }
+    return 0;
+}
+
 // Called by P2P layer when block data is received
 void mxd_handle_blocks_response(const uint8_t *data, size_t data_len, uint32_t block_index) {
     if (!data || data_len == 0) return;
@@ -183,8 +323,10 @@ void mxd_handle_blocks_response(const uint8_t *data, size_t data_len, uint32_t b
         return;
     }
 
-    // Handle unsolicited blocks (e.g., genesis block broadcast)
-    if (!pending_blocks) {
+    // A block that a waiting request asked for goes to that request. Every
+    // other block is handled here as unsolicited (e.g., a block broadcast from
+    // the chain tip, the genesis block), and never touches the request.
+    if (!sync_request_take_block(data, data_len, block_index)) {
         MXD_LOG_INFO("sync", "Received unsolicited block data (len=%zu), attempting to process", data_len);
         
         // Deserialize the block using the network format
@@ -472,54 +614,21 @@ void mxd_handle_blocks_response(const uint8_t *data, size_t data_len, uint32_t b
         mxd_free_block(&block);
         return;
     }
-    
-    if (block_index >= pending_blocks_expected) return;
-
-    // Guard: only accept one response per slot to prevent concurrent
-    // deserializations into the same memory from duplicate responses.
-    if (pending_blocks_received >= pending_blocks_expected) return;
-
-    // Deserialize into a temporary block first to validate height
-    mxd_block_t temp_block;
-    memset(&temp_block, 0, sizeof(temp_block));
-
-    if (mxd_deserialize_block_from_network(data, data_len, &temp_block) != 0) {
-        MXD_LOG_ERROR("sync", "Failed to deserialize requested block %u", block_index);
-        return;
-    }
-
-    // CRITICAL: Verify the received block's height matches what we requested.
-    // Without this check, broadcast blocks from the chain tip can fill
-    // pending_blocks[0] during a sync request, causing the requested block
-    // to be permanently missed (creating a gap in the chain).
-    if (temp_block.height < pending_blocks_start_height ||
-        temp_block.height > pending_blocks_end_height) {
-        MXD_LOG_DEBUG("sync", "Received block height %u but expected %u-%u, routing to unsolicited handler",
-                      temp_block.height, pending_blocks_start_height, pending_blocks_end_height);
-        mxd_free_block(&temp_block);
-        // Re-process as unsolicited block by temporarily clearing pending_blocks
-        mxd_block_t *saved = pending_blocks;
-        pending_blocks = NULL;
-        mxd_handle_blocks_response(data, data_len, 0);
-        pending_blocks = saved;
-        return;
-    }
-
-    // Height matches — copy into pending_blocks slot
-    memcpy(&pending_blocks[block_index], &temp_block, sizeof(mxd_block_t));
-    // Don't free temp_block — its memory is now owned by pending_blocks[block_index]
-
-    pending_blocks_received++;
-    MXD_LOG_DEBUG("sync", "Received block %u (height %u, scores=%u)",
-                  block_index, temp_block.height, temp_block.validator_scores_count);
 }
 
 static mxd_block_t* mxd_request_blocks_from_peers(uint32_t start_height, uint32_t end_height, size_t *block_count) {
     if (!block_count || start_height > end_height) return NULL;
-    
+
+    // A request holds one block: the sync asks for one height at a time.
+    if (start_height != end_height) {
+        MXD_LOG_WARN("sync", "Blocks are requested one height at a time, not requesting %u-%u",
+                     start_height, end_height);
+        return NULL;
+    }
+
     mxd_peer_t peers[MXD_MAX_PEERS];
     size_t peer_count = MXD_MAX_PEERS;
-    
+
     if (mxd_get_peers(peers, &peer_count) != 0 || peer_count == 0) {
         MXD_LOG_WARN("sync", "No peers available to request blocks");
         return NULL;
@@ -542,18 +651,25 @@ static mxd_block_t* mxd_request_blocks_from_peers(uint32_t start_height, uint32_
         return NULL;
     }
     
-    // Set up callback storage
-    pending_blocks = blocks;
-    pending_blocks_received = 0;
-    pending_blocks_expected = count;
-    pending_blocks_start_height = start_height;
-    pending_blocks_end_height = end_height;
+    // Install the request. From here until mxd_sync_request_end() a thread
+    // that receives a block of the requested height may place it in `blocks`.
+    int installed = mxd_sync_request_begin(blocks, count, start_height, end_height);
+    if (installed != 0) {
+        if (installed == -2) {
+            MXD_LOG_WARN("sync", "A block request is already waiting, not requesting block %u",
+                         start_height);
+        } else {
+            MXD_LOG_WARN("sync", "Not a request for one block (%u-%u), not requesting it",
+                         start_height, end_height);
+        }
+        free(blocks);
+        return NULL;
+    }
 
     // Try peers one at a time with a short timeout per peer.
-    // CRITICAL: Do NOT send to ALL peers simultaneously — multiple peers
-    // responding concurrently causes race conditions in the callback
-    // (concurrent deserializations into the same pending_blocks memory,
-    // and duplicate blocks flooding the unsolicited handler after timeout).
+    // Do NOT send to ALL peers simultaneously: the peers that answer after
+    // the first one send blocks nobody is waiting for any more, and those
+    // flood the unsolicited handler.
     int got_response = 0;
     for (size_t i = 0; i < peer_count && !got_response; i++) {
         if (peers[i].state != MXD_PEER_CONNECTED) continue;
@@ -572,23 +688,25 @@ static mxd_block_t* mxd_request_blocks_from_peers(uint32_t start_height, uint32_
         // Short timeout so we quickly move to the next peer if this one
         // is syncing itself (doesn't have the block).
         int wait_ms = 0;
-        while (pending_blocks_received < count && wait_ms < 1500) {
+        while (mxd_sync_request_received() < count && wait_ms < 1500) {
             struct timespec ts = {0, 100000000}; // 100ms
             nanosleep(&ts, NULL);
             wait_ms += 100;
         }
 
-        if (pending_blocks_received >= count) {
+        if (mxd_sync_request_received() >= count) {
             got_response = 1;
         }
         // else: this peer didn't respond in time, try next peer
     }
 
-    pending_blocks = NULL;
+    // Retire the request. Once this returns no thread writes to `blocks`
+    // again: the caller reads them and frees them.
+    uint32_t received = mxd_sync_request_end(blocks);
 
-    if (pending_blocks_received < count) {
+    if (received < count) {
         MXD_LOG_WARN("sync", "Only received %u of %u blocks after trying all peers",
-                     pending_blocks_received, count);
+                     received, count);
     }
 
     *block_count = count;

@@ -53,6 +53,19 @@ int mxd_deserialize_block_from_network(const uint8_t *data, size_t data_len, mxd
 
 int mxd_serialize_block_for_network(const mxd_block_t *block, uint8_t **data, size_t *data_len);
 
+// Bytes each entry of a serialized block takes besides its variable-length
+// key and signature.
+#define MXD_BLOCK_SIGNATURE_ENTRY_OVERHEAD  47  // validator_id(32) timestamp(8) algo_id(1) sig_len(2) chain_position(4)
+#define MXD_BLOCK_MEMBERSHIP_ENTRY_OVERHEAD 45  // node_address(32) timestamp(8) algo_id(1) pk_len(2) sig_len(2)
+#define MXD_BLOCK_EVICTION_ENTRY_OVERHEAD   77  // target(32) evictor(32) timestamp(8) algo_id(1) pk_len(2) sig_len(2)
+#define MXD_BLOCK_SCORE_ENTRY_SIZE          60  // address(32) stake(8) proposed(4) signed(4) latency(8) since_joined(4)
+#define MXD_BLOCK_TRANSACTION_OVERHEAD       4  // length prefix of each transaction
+
+// Number of bytes mxd_serialize_block_for_network produces for `block` as it
+// is now. That serialization is what is stored, what is broadcast and what is
+// served to a node that asks for the block. 0 for a NULL block.
+size_t mxd_block_serialized_size(const mxd_block_t *block);
+
 int mxd_block_exists_at_height(uint32_t height);
 
 // 1 when `block` is the block the height index holds at block->height (part

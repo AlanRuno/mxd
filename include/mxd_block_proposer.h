@@ -6,8 +6,22 @@ extern "C" {
 #endif
 
 #include "mxd_blockchain.h"
+#include "mxd_p2p.h"
 #include "mxd_transaction.h"
+#include <stddef.h>
 #include <stdint.h>
+
+// A block travels between nodes as one message: when its proposer broadcasts
+// it and when a node that is catching up asks for it. Nothing larger than
+// MXD_MAX_MESSAGE_SIZE can be sent, so a larger block could be stored by its
+// proposer and by nobody else. A proposer therefore never builds one.
+#define MXD_MAX_BLOCK_BYTES MXD_MAX_MESSAGE_SIZE
+
+// Part of a block that mempool transactions never use. It holds what the block
+// gains after its transactions are chosen (a score entry and a signature per
+// validator) and leaves the rest to the entries the protocol itself places in
+// a block: bridge mints and validator JOIN and EVICT entries.
+#define MXD_BLOCK_PROTOCOL_HEADROOM (MXD_MAX_BLOCK_BYTES / 4)
 
 // Block proposer configuration
 #define MXD_BLOCK_CLOSE_TIMEOUT_MS 2000      // 2 seconds (smaller blocks propagate faster via gossip)
@@ -42,24 +56,53 @@ int mxd_init_block_proposer(const uint8_t proposer_id[32]);
 // Start proposing a new block
 int mxd_start_block_proposal(const uint8_t prev_hash[64], uint32_t height);
 
-// Add transaction to current block
+// Number of validators that sign the block being built and get a score entry
+// in it. Call after mxd_start_block_proposal; a proposal that was not told
+// counts none and keeps only MXD_BLOCK_PROTOCOL_HEADROOM free.
+void mxd_set_block_validators(uint32_t validators);
+uint32_t mxd_get_block_validators(void);
+
+// Bytes `block` still gains after its content is chosen: the score entries it
+// does not carry yet and the signatures still to come, each at its largest,
+// for a set of `validators` signers.
+size_t mxd_block_bytes_still_to_come(const mxd_block_t *block, uint32_t validators);
+
+// 1 when `block`, once every one of `validators` has signed it, still fits in
+// one message; 0 when it does not.
+int mxd_block_fits_message(const mxd_block_t *block, uint32_t validators);
+
+// 1 when the block being built can take `extra_bytes` more and still fit in
+// one message when complete; 0 when it cannot, or when no proposal is open.
+// For the entries the protocol places in a block (JOIN, EVICT).
+int mxd_block_has_room(size_t extra_bytes);
+
+// Add transaction to current block. -1 when it is not added, which includes a
+// block that has no room for it.
 int mxd_add_transaction_to_block(const mxd_transaction_t* tx);
 
 // Outcome of mxd_include_transaction_in_block.
-#define MXD_INCLUDE_OK         0   // added to the block
-#define MXD_INCLUDE_INVALID  (-1)  // does not validate against the current state: drop it
-#define MXD_INCLUDE_CONFLICT (-2)  // spends an input a transaction of this block already spends: drop it
-#define MXD_INCLUDE_ERROR    (-3)  // not added (no open proposal, allocation failure): keep it
+#define MXD_INCLUDE_OK          0   // added to the block
+#define MXD_INCLUDE_INVALID   (-1)  // does not validate against the current state: drop it
+#define MXD_INCLUDE_CONFLICT  (-2)  // spends an input a transaction of this block already spends: drop it
+#define MXD_INCLUDE_ERROR     (-3)  // not added (no open proposal, allocation failure): keep it
+#define MXD_INCLUDE_NO_ROOM   (-4)  // the block has no room left for it: keep it for the next block
+#define MXD_INCLUDE_TOO_LARGE (-5)  // larger than the transactions of a whole block may be: drop it
 
 // Add a mempool transaction to the block being built, after checking it.
-// tx->tx_hash is overwritten with the identifier recomputed from the content,
+// The block must have room for it: mempool transactions fill a block up to
+// MXD_MAX_BLOCK_BYTES less the larger of MXD_BLOCK_PROTOCOL_HEADROOM and what
+// the block still gains (mxd_block_bytes_still_to_come), and what does not
+// fit waits for the next block. Then tx->tx_hash is overwritten with the
+// identifier recomputed from the content,
 // the transaction must pass mxd_validate_transaction against the current UTXO
 // state, and none of its inputs may already be spent by a transaction placed
 // in this block. A block carrying one transaction its peers cannot apply is
 // rejected whole, so nothing unchecked is allowed in.
 int mxd_include_transaction_in_block(mxd_transaction_t* tx);
 
-// Add v3 transaction to current block (bridge mints/burns)
+// Add v3 transaction to current block (bridge mints/burns). 0 when added,
+// MXD_INCLUDE_NO_ROOM when the block cannot take it and still fit in one
+// message (it waits for the next block), -1 on any other failure.
 int mxd_add_transaction_v3_to_block(const mxd_transaction_v3_t* tx);
 
 // Check if block should be closed (5 second timeout)

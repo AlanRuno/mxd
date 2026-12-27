@@ -3305,6 +3305,30 @@ int mxd_dequeue_bridge_mints(mxd_transaction_v3_t *out, size_t max_count, size_t
   return 0;
 }
 
+int mxd_peek_bridge_mints(mxd_transaction_v3_t *out, size_t max_count, size_t *out_count) {
+  if (!out || !out_count) return -1;
+
+  pthread_mutex_lock(&pending_bridge_mutex);
+
+  size_t count = pending_bridge_count < max_count ? pending_bridge_count : max_count;
+
+  // Deep copies: the queue keeps its own entries.
+  for (size_t i = 0; i < count; i++) {
+    if (bridge_tx_deep_copy(&out[i], &pending_bridge_txs[i]) != 0) {
+      for (size_t j = 0; j < i; j++) {
+        mxd_free_transaction_v3(&out[j]);
+      }
+      pthread_mutex_unlock(&pending_bridge_mutex);
+      *out_count = 0;
+      return -1;
+    }
+  }
+  *out_count = count;
+
+  pthread_mutex_unlock(&pending_bridge_mutex);
+  return 0;
+}
+
 // Remove from the pending queue the entries that are the same action as
 // `tx`, by the keys the queue deduplicates on: (type, nonce) for an admin
 // transaction, the identifier or the source transaction for a bridge mint.
