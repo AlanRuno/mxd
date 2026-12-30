@@ -87,13 +87,16 @@ We thank the following researchers for responsibly disclosed findings:
 - **ibnu76** (2026-09-04) — `MXDBridgeV3.recoverToken` used a raw `IERC20.transfer`
   whose `false` return value was ignored; fixed with `SafeERC20.safeTransfer` plus
   regression tests (2026-09-29).
-- **nonbangkok** (2026-12-25, 2026-12-26) — in v0.4.0 and earlier, transactions received
-  over P2P entered blocks without validation, value conservation was not overflow-checked
-  when a block was applied, outputs were stored under the unverified `tx_hash` field of the
-  wire format, and a node stored the next block a peer sent without verifying its proposer
-  or its signatures; fixed in v0.5.0. In v0.5.0 and earlier, nothing limited the size of a
-  block, so a proposer could store a block too large to send to any peer, and the block
-  sync could write a block received from a peer into freed memory; fixed in v0.5.1.
+- **nonbangkok** (2026-12-25, 2026-12-26, 2026-12-28) — in v0.4.0 and earlier,
+  transactions received over P2P entered blocks without validation, value conservation was
+  not overflow-checked when a block was applied, outputs were stored under the unverified
+  `tx_hash` field of the wire format, and a node stored the next block a peer sent without
+  verifying its proposer or its signatures; fixed in v0.5.0. In v0.5.0 and earlier,
+  nothing limited the size of a block, so a proposer could store a block too large to send
+  to any peer, and the block sync could write a block received from a peer into freed
+  memory; fixed in v0.5.1. In v0.5.1 and earlier, a silent P2P connection that gave way to
+  a new one made the node close descriptors it did not own, and a peer that stopped
+  reading held the thread that sent to it; fixed in v0.5.2.
 
 ## Hardening philosophy
 

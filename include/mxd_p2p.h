@@ -233,6 +233,25 @@ mxd_peer_liveness_t mxd_p2p_peer_liveness(time_t now, time_t activated_at, time_
 uint8_t *mxd_p2p_build_peers_payload(const mxd_dht_node_t *peers, size_t peer_count,
                                      size_t *out_len, size_t *out_count);
 
+// Write n bytes to a connected socket without ever waiting on the peer for
+// longer than told (unit-tested). The call gives up when the socket has
+// accepted no byte for stall_ms, and in any case budget_ms after it began.
+// Returns 0 when all n bytes are in the socket buffer and -1 otherwise, with
+// errno set (ETIMEDOUT when the peer did not read in time). After -1 an
+// unknown part of the bytes may have been sent. This is the loop that writes
+// every frame the node sends to a peer, with the limits given by the caller:
+// a peer that stops reading costs the thread that sends to it a bounded time
+// and then loses its connection.
+int mxd_p2p_write_bounded(int sock, const void *buffer, size_t n, int stall_ms, int budget_ms);
+
+// Test hook: the limits of one send (milliseconds) and the silence (seconds)
+// after which an inbound connection gives way to a new one from the same
+// address. A negative value leaves that setting as it is.
+void mxd_test_set_p2p_timing(int stall_ms, int budget_ms, int stale_s);
+
+// Test hook: the number of connection slots that some connection owns.
+int mxd_test_p2p_slots_in_use(void);
+
 // Get node's public and private keys
 int mxd_get_node_keys(uint8_t *public_key_out, uint8_t *private_key_out);
 int mxd_get_node_algo_id(uint8_t *out_algo_id);

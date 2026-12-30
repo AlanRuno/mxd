@@ -5,12 +5,14 @@
 #include <time.h>
 #include <signal.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <openssl/sha.h>
 #include <openssl/rand.h>
 
@@ -70,10 +72,11 @@ static uint32_t consecutive_errors = 0;
 static mxd_message_handler_t message_handler = NULL;
 static int error_simulation_count = 0;
 
-static int server_socket = -1;
+// Written by mxd_start_p2p() and mxd_stop_p2p() while the server thread reads it.
+static atomic_int server_socket = -1;
 static pthread_t server_thread;
 static pthread_t connection_threads[MXD_MAX_PEERS];
-static volatile int server_running = 0;
+static atomic_int server_running = 0;
 static pthread_mutex_t peer_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t rate_limit_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -119,10 +122,110 @@ typedef struct {
     int has_sent_token;
     int has_received_token;
     int handshake_done;                 // Flag to indicate handshake is already completed (for outbound connections)
+    int in_use;                         // Slot belongs to a connection until its owner releases it (see below)
+    int writers;                        // Threads other than the owner that are sending on this socket right now
 } peer_connection_t;
 
 static peer_connection_t active_connections[MXD_MAX_PEERS];
 static size_t active_connection_count = 0;
+
+// Ownership of a connection slot and of its socket.
+//
+// A slot is taken (in_use) when a connection is accepted or dialled, and it
+// stays taken until the one thread that owns the connection releases it: the
+// dialling thread first, then connection_handler(). Only the owner closes
+// the socket, once, in release_connection_slot(). Every other thread that
+// wants a connection gone retires it (retire_connection_locked()): the slot
+// stops being active and its socket is shut down, which wakes the owner. A
+// retired slot is not given to a new connection before its owner has
+// released it, so no thread ever works on a slot, or closes a descriptor,
+// that has passed to another connection. A descriptor closed twice is not a
+// harmless error here: by the second close the number may belong to a file
+// of the database.
+//
+// A thread that sends on a connection it does not own counts itself in
+// `writers` for as long as it uses the socket, and the owner waits for that
+// count to reach zero before it closes. conn_write_mutex[] lets one frame
+// (header and payload) reach the socket whole, whoever sends it. `active`,
+// `in_use` and `writers` are read and written under peer_mutex; `socket` is
+// written under it, and read without it only by the owner.
+// A retired slot stays taken until its owner has released it, and an owner
+// can be kept busy for long. An address that has this many such slots gets
+// no new slot, accepted or dialled, until one of them is released; otherwise
+// a peer that keeps its handler threads busy and has its connections replaced
+// again and again would take the table slot by slot. Slots in use do not
+// count, so several peers behind one address are not affected.
+#define MXD_MAX_CLOSING_SLOTS_PER_ADDRESS 2
+
+static pthread_mutex_t conn_write_mutex[MXD_MAX_PEERS];
+static pthread_once_t conn_write_mutex_once = PTHREAD_ONCE_INIT;
+static pthread_cond_t conn_state_cond = PTHREAD_COND_INITIALIZER;
+
+static void init_conn_write_mutexes(void) {
+    for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
+        pthread_mutex_init(&conn_write_mutex[i], NULL);
+    }
+}
+
+// Caller holds peer_mutex. Returns the first slot that no connection owns, or -1.
+static int find_free_slot_locked(void) {
+    for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
+        if (!active_connections[i].in_use) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+// Caller holds peer_mutex. Slots of this address whose connection was retired
+// and whose owner has not released them yet.
+static int closing_slots_locked(const char *address) {
+    int count = 0;
+    for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
+        if (active_connections[i].in_use && !active_connections[i].active &&
+            strcmp(active_connections[i].address, address) == 0) {
+            count++;
+        }
+    }
+    return count;
+}
+
+// Caller holds peer_mutex. The connection is over for everyone but its
+// owner: it is no longer found by address, and its owner wakes up, closes
+// the socket and releases the slot. Never closes the socket itself.
+static void retire_connection_locked(peer_connection_t *conn) {
+    if (conn->active) {
+        conn->active = 0;
+        active_connection_count--;
+    }
+    if (conn->socket >= 0) {
+        shutdown(conn->socket, SHUT_RDWR);
+    }
+}
+
+// Owner only, once per connection: closes the socket and gives the slot back.
+static void release_connection_slot(peer_connection_t *conn) {
+    pthread_mutex_lock(&peer_mutex);
+    retire_connection_locked(conn);
+    // The shutdown above ends any send in progress at once.
+    while (conn->writers > 0) {
+        pthread_cond_wait(&conn_state_cond, &peer_mutex);
+    }
+    if (conn->socket >= 0) {
+        close(conn->socket);
+        conn->socket = -1;
+    }
+    conn->in_use = 0;
+    pthread_cond_broadcast(&conn_state_cond);
+    pthread_mutex_unlock(&peer_mutex);
+}
+
+static int connection_is_active(peer_connection_t *conn) {
+    pthread_mutex_lock(&peer_mutex);
+    int active = conn->active;
+    pthread_mutex_unlock(&peer_mutex);
+    return active;
+}
 
 typedef struct {
     char address[256];
@@ -162,12 +265,55 @@ mxd_peer_liveness_t mxd_p2p_peer_liveness(time_t now, time_t activated_at, time_
     return MXD_PEER_LIVENESS_OK;
 }
 
+// How long one frame may take to enter the socket buffer. A peer that takes
+// no byte for MXD_P2P_SEND_STALL_MS, or that has not taken the whole frame
+// when its budget is spent, is not reading: the send fails and the
+// connection is dropped. Without a limit, one peer that stops reading holds
+// whichever thread sends to it next (the consensus thread included) for as
+// long as it stays connected.
+#define MXD_P2P_SEND_STALL_MS 5000
+#define MXD_P2P_SEND_BUDGET_MS 10000
+// A large frame gets, on top of the budget, the time its payload takes at this
+// rate (bytes per second), so that a peer on a slow link is not cut off in the
+// middle of a block it is taking. A full 1 MiB frame gets 16 more seconds.
+#define MXD_P2P_SEND_MIN_RATE 65536
+// How often a send that found the socket buffer full tries again.
+#define MXD_P2P_SEND_RETRY_MS 100
+
+static atomic_int send_stall_ms = MXD_P2P_SEND_STALL_MS;
+static atomic_int send_budget_ms = MXD_P2P_SEND_BUDGET_MS;
+// Silence after which an inbound connection gives way to a new one from the
+// same address.
+static atomic_int stale_after_s = MXD_KEEPALIVE_TIMEOUT;
+
+/* Test hook: the limits of one send and the silence after which an inbound
+ * connection gives way to a new one from the same address. A negative value
+ * leaves that setting as it is. */
+void mxd_test_set_p2p_timing(int stall_ms, int budget_ms, int stale_s) {
+    if (stall_ms >= 0) send_stall_ms = stall_ms;
+    if (budget_ms >= 0) send_budget_ms = budget_ms;
+    if (stale_s >= 0) stale_after_s = stale_s;
+}
+
+/* Test hook: the number of connection slots that some connection owns. */
+int mxd_test_p2p_slots_in_use(void) {
+    int count = 0;
+    pthread_mutex_lock(&peer_mutex);
+    for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
+        if (active_connections[i].in_use) {
+            count++;
+        }
+    }
+    pthread_mutex_unlock(&peer_mutex);
+    return count;
+}
+
 static pthread_t keepalive_thread;
-static volatile int keepalive_running = 0;
+static atomic_int keepalive_running = 0;
 static int keepalive_thread_created = 0;
 
 static pthread_t peer_connector_thread;
-static volatile int peer_connector_running = 0;
+static atomic_int peer_connector_running = 0;
 static int peer_connector_thread_created = 0;
 
 static int server_thread_created = 0;
@@ -223,31 +369,125 @@ static int read_n(int sock, void *buffer, size_t n) {
     return 0;
 }
 
-static int write_n(int sock, const void *buffer, size_t n) {
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+// Writes n bytes to sock without ever waiting on the peer for longer than it
+// is told to: it gives up when the socket has accepted no byte for stall_ms,
+// and in any case at deadline_ms (monotonic clock). Returns 0 when all n bytes
+// are in the socket buffer and -1 otherwise, with errno set (ETIMEDOUT when
+// the peer did not read in time). After -1 an unknown part of the bytes may
+// be on the wire, so the stream is no longer framed and the caller must drop
+// the connection.
+static int write_until(int sock, const void *buffer, size_t n, int stall_ms, uint64_t deadline_ms) {
     size_t total_written = 0;
     const uint8_t *buf = (const uint8_t*)buffer;
     
-#ifdef MSG_NOSIGNAL
-    int flags = MSG_NOSIGNAL;
-#else
     int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
 #endif
+#ifdef MSG_DONTWAIT
+    // Never block inside send(): the waiting is done below, in short steps.
+    // Where this flag does not exist the send timeout of the socket is the
+    // limit of each send().
+    flags |= MSG_DONTWAIT;
+#endif
+
+    uint64_t last_progress_ms = monotonic_ms();
+    int was_writable = 0;
     
     while (total_written < n) {
         ssize_t bytes_written = send(sock, buf + total_written, n - total_written, flags);
-        if (bytes_written <= 0) {
-            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                return -1; // Error
+        if (bytes_written > 0) {
+            total_written += (size_t)bytes_written;
+            last_progress_ms = monotonic_ms();
+            was_writable = 0;
+            if (total_written < n && last_progress_ms >= deadline_ms) {
+                errno = ETIMEDOUT;
+                return -1;
             }
-            if (errno == EINTR) {
-                continue;
-            }
+            continue;
+        }
+        if (bytes_written == 0) {
+            errno = EPIPE;
             return -1;
         }
-        total_written += bytes_written;
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+            return -1;
+        }
+
+        // The socket buffer is full: wait for the peer to take something.
+        uint64_t now = monotonic_ms();
+        uint64_t silent_ms = now - last_progress_ms;
+        if (now >= deadline_ms || silent_ms >= (uint64_t)stall_ms) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        uint64_t wait_ms = deadline_ms - now;
+        if ((uint64_t)stall_ms - silent_ms < wait_ms) {
+            wait_ms = (uint64_t)stall_ms - silent_ms;
+        }
+        // poll() reports a TCP socket writable only once a good part of its
+        // buffer is free, while send() takes bytes as soon as there is any
+        // room. So send() is tried again at least this often, and a peer that
+        // reads slowly but steadily is not taken for one that does not read.
+        if (wait_ms > MXD_P2P_SEND_RETRY_MS) {
+            wait_ms = MXD_P2P_SEND_RETRY_MS;
+        }
+        if (was_writable) {
+            // Reported writable and still nothing was taken: do not spin.
+            usleep(10000); // 10ms
+        }
+
+        struct pollfd pfd;
+        pfd.fd = sock;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int ready = poll(&pfd, 1, (int)wait_ms);
+        if (ready < 0 && errno != EINTR) {
+            return -1;
+        }
+        // On an error or a hang-up poll() returns as well, and the next send()
+        // reports it.
+        was_writable = (ready > 0);
     }
     
     return 0;
+}
+
+int mxd_p2p_write_bounded(int sock, const void *buffer, size_t n, int stall_ms, int budget_ms) {
+    if (sock < 0 || (!buffer && n > 0) || stall_ms < 0 || budget_ms < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return write_until(sock, buffer, n, stall_ms, monotonic_ms() + (uint64_t)budget_ms);
+}
+
+// One frame, header and payload, under one deadline.
+static int write_frame(int sock, const mxd_wire_header_t *wire_header,
+                       const void *payload, size_t payload_length) {
+    int stall_ms = send_stall_ms;
+    uint64_t deadline_ms = monotonic_ms() + (uint64_t)send_budget_ms +
+                           ((uint64_t)payload_length * 1000) / MXD_P2P_SEND_MIN_RATE;
+    if (write_until(sock, wire_header, sizeof(*wire_header), stall_ms, deadline_ms) != 0) {
+        return -1;
+    }
+    return write_until(sock, payload, payload_length, stall_ms, deadline_ms);
+}
+
+// The same on the socket of a connection slot, one frame at a time: the
+// threads that broadcast and the owner of the connection all write here.
+// The caller is the owner of the connection or is counted in its writers.
+static int write_frame_on_slot(size_t slot, int sock, const mxd_wire_header_t *wire_header,
+                               const void *payload, size_t payload_length) {
+    pthread_mutex_lock(&conn_write_mutex[slot]);
+    int result = write_frame(sock, wire_header, payload, payload_length);
+    pthread_mutex_unlock(&conn_write_mutex[slot]);
+    return result;
 }
 
 static void header_to_wire(const mxd_message_header_t *header, mxd_wire_header_t *wire) {
@@ -307,135 +547,26 @@ static int parse_wire_header(const uint8_t *buffer, mxd_message_header_t *header
     return 0;
 }
 
+// For the owner of the connection only (the socket cannot be closed under it).
 static int send_on_connection(peer_connection_t *conn, mxd_message_type_t type, const void *payload, size_t payload_length) {
-    if (!conn || !conn->active || !payload || payload_length > MXD_MAX_MESSAGE_SIZE) {
-        return -1;
-    }
-    
-    const mxd_secrets_t *secrets = mxd_get_secrets();
-    if (!secrets) {
-        MXD_LOG_ERROR("p2p", "Secrets not initialized");
-        return -1;
-    }
-    
-    mxd_message_header_t header = {
-        .magic = secrets->network_magic,
-        .type = type,
-        .length = payload_length
-    };
-    
-    if (conn->has_received_token) {
-        memcpy(header.session_token, conn->received_session_token, 16);
-    } else {
-        memset(header.session_token, 0, 16);
-    }
-    
-    if (mxd_sha512(payload, payload_length, header.checksum) != 0) {
-        return -1;
-    }
-    
-    mxd_wire_header_t wire_header;
-    header_to_wire(&header, &wire_header);
-    
-    if (write_n(conn->socket, &wire_header, sizeof(wire_header)) != 0) {
-        return -1;
-    }
-    
-    if (write_n(conn->socket, payload, payload_length) != 0) {
-        return -1;
-    }
-    
-    return 0;
-}
-
-static int send_on_socket(int sock, mxd_message_type_t type, const void* payload, size_t payload_length) {
-    if (sock < 0 || !payload || payload_length > MXD_MAX_MESSAGE_SIZE) {
-        return -1;
-    }
-    
-    const mxd_secrets_t *secrets = mxd_get_secrets();
-    if (!secrets) {
-        MXD_LOG_ERROR("p2p", "Secrets not initialized");
-        return -1;
-    }
-    
-    mxd_message_header_t header = {
-        .magic = secrets->network_magic,
-        .type = type,
-        .length = payload_length
-    };
-    
-    memset(header.session_token, 0, 16);
-    
-    if (mxd_sha512(payload, payload_length, header.checksum) != 0) {
-        return -1;
-    }
-    
-    MXD_LOG_INFO("p2p", "Sending message: type=%d, payload_length=%zu", type, payload_length);
-    
-    mxd_wire_header_t wire_header;
-    header_to_wire(&header, &wire_header);
-    
-    if (write_n(sock, &wire_header, sizeof(wire_header)) != 0) {
-        MXD_LOG_WARN("p2p", "Failed to write header: type=%d, errno=%d (%s)", type, errno, strerror(errno));
-        return -1;
-    }
-    
-    if (write_n(sock, payload, payload_length) != 0) {
-        MXD_LOG_WARN("p2p", "Failed to write payload: type=%d, length=%zu, errno=%d (%s)", 
-                    type, payload_length, errno, strerror(errno));
-        return -1;
-    }
-    
-    MXD_LOG_INFO("p2p", "Successfully sent message: type=%d, payload_length=%zu", type, payload_length);
-    return 0;
-}
-
-// Thread-safe send: atomically finds connection by peer address, validates it's
-// active, copies needed state under the lock, then sends outside the lock.
-// Returns 0 on success, -1 on failure.
-static int send_to_peer_safe(const char *address, uint16_t port,
-                             mxd_message_type_t type, const void *payload,
-                             size_t payload_length) {
-    if (!address || !payload || payload_length > MXD_MAX_MESSAGE_SIZE) {
+    if (!conn || !payload || payload_length > MXD_MAX_MESSAGE_SIZE) {
         return -1;
     }
 
     int sock = -1;
-    uint8_t session_token[16];
+    int active = 0;
     int has_token = 0;
-
+    uint8_t session_token[16];
     pthread_mutex_lock(&peer_mutex);
-    // Find by exact port or listen port match
-    for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
-        if (active_connections[i].active &&
-            strcmp(active_connections[i].address, address) == 0 &&
-            (active_connections[i].port == port || active_connections[i].peer_listen_port == port)) {
-            sock = active_connections[i].socket;
-            has_token = active_connections[i].has_received_token;
-            if (has_token) {
-                memcpy(session_token, active_connections[i].received_session_token, 16);
-            }
-            break;
-        }
-    }
-    // Fallback: address-only match
-    if (sock < 0) {
-        for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
-            if (active_connections[i].active &&
-                strcmp(active_connections[i].address, address) == 0) {
-                sock = active_connections[i].socket;
-                has_token = active_connections[i].has_received_token;
-                if (has_token) {
-                    memcpy(session_token, active_connections[i].received_session_token, 16);
-                }
-                break;
-            }
-        }
+    active = conn->active;
+    sock = conn->socket;
+    has_token = conn->has_received_token;
+    if (has_token) {
+        memcpy(session_token, conn->received_session_token, 16);
     }
     pthread_mutex_unlock(&peer_mutex);
 
-    if (sock < 0) {
+    if (!active || sock < 0) {
         return -1;
     }
 
@@ -464,15 +595,165 @@ static int send_to_peer_safe(const char *address, uint16_t port,
     mxd_wire_header_t wire_header;
     header_to_wire(&header, &wire_header);
 
-    if (write_n(sock, &wire_header, sizeof(wire_header)) != 0) {
+    return write_frame_on_slot((size_t)(conn - active_connections), sock, &wire_header, payload, payload_length);
+}
+
+// Sends one frame without a session token. `conn` is the slot that `sock`
+// belongs to, or NULL while the connection has no slot yet; with a slot the
+// caller must be the owner of the connection.
+static int send_on_socket(peer_connection_t *conn, int sock, mxd_message_type_t type, const void* payload, size_t payload_length) {
+    if (sock < 0 || !payload || payload_length > MXD_MAX_MESSAGE_SIZE) {
         return -1;
     }
 
-    if (write_n(sock, payload, payload_length) != 0) {
+    const mxd_secrets_t *secrets = mxd_get_secrets();
+    if (!secrets) {
+        MXD_LOG_ERROR("p2p", "Secrets not initialized");
         return -1;
     }
 
+    mxd_message_header_t header = {
+        .magic = secrets->network_magic,
+        .type = type,
+        .length = payload_length
+    };
+
+    memset(header.session_token, 0, 16);
+
+    if (mxd_sha512(payload, payload_length, header.checksum) != 0) {
+        return -1;
+    }
+
+    MXD_LOG_INFO("p2p", "Sending message: type=%d, payload_length=%zu", type, payload_length);
+
+    mxd_wire_header_t wire_header;
+    header_to_wire(&header, &wire_header);
+
+    int result = conn
+        ? write_frame_on_slot((size_t)(conn - active_connections), sock, &wire_header, payload, payload_length)
+        : write_frame(sock, &wire_header, payload, payload_length);
+    if (result != 0) {
+        MXD_LOG_WARN("p2p", "Failed to write message: type=%d, length=%zu, errno=%d (%s)",
+                    type, payload_length, errno, strerror(errno));
+        return -1;
+    }
+
+    MXD_LOG_INFO("p2p", "Successfully sent message: type=%d, payload_length=%zu", type, payload_length);
     return 0;
+}
+
+// Finds the active connection to a peer and counts the caller in as one of
+// its writers. From here to end_peer_send() the socket stays open and stays
+// this connection's, even if the connection ends meanwhile. Returns the slot,
+// or -1 when there is no active connection to that peer.
+static int begin_peer_send(const char *address, uint16_t port, int *sock,
+                           uint8_t session_token[16], int *has_token) {
+    int slot = -1;
+
+    pthread_mutex_lock(&peer_mutex);
+    // Find by exact port or listen port match
+    for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
+        if (active_connections[i].active &&
+            strcmp(active_connections[i].address, address) == 0 &&
+            (active_connections[i].port == port || active_connections[i].peer_listen_port == port)) {
+            slot = (int)i;
+            break;
+        }
+    }
+    // Fallback: address-only match
+    if (slot < 0) {
+        for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
+            if (active_connections[i].active &&
+                strcmp(active_connections[i].address, address) == 0) {
+                slot = (int)i;
+                break;
+            }
+        }
+    }
+    if (slot >= 0 && active_connections[slot].socket < 0) {
+        slot = -1;
+    }
+    if (slot >= 0) {
+        active_connections[slot].writers++;
+        *sock = active_connections[slot].socket;
+        *has_token = active_connections[slot].has_received_token;
+        if (*has_token) {
+            memcpy(session_token, active_connections[slot].received_session_token, 16);
+        }
+    }
+    pthread_mutex_unlock(&peer_mutex);
+
+    return slot;
+}
+
+// Ends what begin_peer_send() began. After a failed send part of a frame may
+// be on the wire and the peer can no longer find where the next one starts,
+// so the connection is retired: its owner closes it and the peer connects
+// again.
+static void end_peer_send(int slot, int send_failed) {
+    pthread_mutex_lock(&peer_mutex);
+    if (send_failed) {
+        retire_connection_locked(&active_connections[slot]);
+    }
+    if (--active_connections[slot].writers == 0) {
+        pthread_cond_broadcast(&conn_state_cond);
+    }
+    pthread_mutex_unlock(&peer_mutex);
+}
+
+// Thread-safe send: finds the connection by peer address and sends on it as
+// a counted writer, outside the table lock, within the time a frame may take.
+// Returns 0 on success, -1 on failure.
+static int send_to_peer_safe(const char *address, uint16_t port,
+                             mxd_message_type_t type, const void *payload,
+                             size_t payload_length) {
+    if (!address || !payload || payload_length > MXD_MAX_MESSAGE_SIZE) {
+        return -1;
+    }
+
+    int sock = -1;
+    uint8_t session_token[16];
+    int has_token = 0;
+    int slot = begin_peer_send(address, port, &sock, session_token, &has_token);
+    if (slot < 0) {
+        return -1;
+    }
+
+    const mxd_secrets_t *secrets = mxd_get_secrets();
+    if (!secrets) {
+        MXD_LOG_ERROR("p2p", "Secrets not initialized");
+        end_peer_send(slot, 0);
+        return -1;
+    }
+
+    mxd_message_header_t header = {
+        .magic = secrets->network_magic,
+        .type = type,
+        .length = payload_length
+    };
+
+    if (has_token) {
+        memcpy(header.session_token, session_token, 16);
+    } else {
+        memset(header.session_token, 0, 16);
+    }
+
+    if (mxd_sha512(payload, payload_length, header.checksum) != 0) {
+        end_peer_send(slot, 0);
+        return -1;
+    }
+
+    mxd_wire_header_t wire_header;
+    header_to_wire(&header, &wire_header);
+
+    int result = write_frame_on_slot((size_t)slot, sock, &wire_header, payload, payload_length);
+    if (result != 0) {
+        MXD_LOG_WARN("p2p", "Send to %s:%d failed (type=%d, length=%zu, errno=%d: %s), dropping the connection",
+                     address, port, type, payload_length, errno, strerror(errno));
+    }
+    end_peer_send(slot, result != 0);
+
+    return result;
 }
 
 static void update_unified_peer_sent(const char *address, uint16_t port) {
@@ -605,20 +886,6 @@ int mxd_reset_rate_limit(void) {
 // The pointer is always valid memory, but the connection may be closed by
 // another thread after the mutex is released. Callers doing I/O should use
 // send_on_connection_safe() instead of find + send_on_connection.
-static peer_connection_t* find_connection(const char *address, uint16_t port) {
-    pthread_mutex_lock(&peer_mutex);
-    for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
-        if (active_connections[i].active &&
-            strcmp(active_connections[i].address, address) == 0 &&
-            (active_connections[i].port == port || active_connections[i].peer_listen_port == port)) {
-            pthread_mutex_unlock(&peer_mutex);
-            return &active_connections[i];
-        }
-    }
-    pthread_mutex_unlock(&peer_mutex);
-    return NULL;
-}
-
 static peer_connection_t* find_connection_by_socket(int sock) {
     pthread_mutex_lock(&peer_mutex);
     for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
@@ -631,14 +898,13 @@ static peer_connection_t* find_connection_by_socket(int sock) {
     return NULL;
 }
 
-static peer_connection_t* find_connection_for_peer(const char *address, uint16_t port) {
-    pthread_mutex_lock(&peer_mutex);
+// Caller holds peer_mutex.
+static peer_connection_t* find_connection_for_peer_locked(const char *address, uint16_t port) {
     // First pass: exact port or listen port match
     for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
         if (active_connections[i].active &&
             strcmp(active_connections[i].address, address) == 0 &&
             (active_connections[i].port == port || active_connections[i].peer_listen_port == port)) {
-            pthread_mutex_unlock(&peer_mutex);
             return &active_connections[i];
         }
     }
@@ -646,12 +912,17 @@ static peer_connection_t* find_connection_for_peer(const char *address, uint16_t
     for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
         if (active_connections[i].active &&
             strcmp(active_connections[i].address, address) == 0) {
-            pthread_mutex_unlock(&peer_mutex);
             return &active_connections[i];
         }
     }
-    pthread_mutex_unlock(&peer_mutex);
     return NULL;
+}
+
+static peer_connection_t* find_connection_for_peer(const char *address, uint16_t port) {
+    pthread_mutex_lock(&peer_mutex);
+    peer_connection_t *conn = find_connection_for_peer_locked(address, port);
+    pthread_mutex_unlock(&peer_mutex);
+    return conn;
 }
 
 // Canonical port for the unified peer table: the peer's LISTEN port whenever a
@@ -659,11 +930,16 @@ static peer_connection_t* find_connection_for_peer(const char *address, uint16_t
 // port that must not be used as an identity — it created a second, starving
 // record for every inbound peer and PING targets no one listens on).
 static uint16_t unified_port_for(const char *address, uint16_t port) {
-    peer_connection_t *conn = find_connection_for_peer(address, port);
-    if (conn && conn->peer_listen_port != 0) {
-        return conn->peer_listen_port;
+    // Read under the lock: once it is released the slot may pass to another
+    // connection, whose listen port is not this peer's.
+    uint16_t listen_port = 0;
+    pthread_mutex_lock(&peer_mutex);
+    peer_connection_t *conn = find_connection_for_peer_locked(address, port);
+    if (conn) {
+        listen_port = conn->peer_listen_port;
     }
-    return port;
+    pthread_mutex_unlock(&peer_mutex);
+    return listen_port != 0 ? listen_port : port;
 }
 
 static int validate_message(const mxd_message_header_t *header, const void *payload, peer_connection_t *conn) {
@@ -901,7 +1177,8 @@ static void handle_get_peers_message(const char *address, uint16_t port, const v
     free(response);
 }
 
-static void handle_get_peers_on_socket(int sock, const char *address, uint16_t port, const void *payload, size_t length) {
+// Called by the owner of the connection (its handler thread).
+static void handle_get_peers_on_connection(peer_connection_t *conn, const char *address, uint16_t port, const void *payload, size_t length) {
     uint16_t peer_listening_port = port;
 
     if (length >= sizeof(uint16_t)) {
@@ -941,25 +1218,24 @@ static void handle_get_peers_on_socket(int sock, const char *address, uint16_t p
         return;
     }
 
-    // Atomically check if this socket has a session token
+    // Read the socket and the session token of this connection under the lock
     uint8_t session_token[16];
     int has_token = 0;
+    int sock = -1;
     pthread_mutex_lock(&peer_mutex);
-    for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
-        if (active_connections[i].active && active_connections[i].socket == sock) {
-            has_token = active_connections[i].has_received_token;
-            if (has_token) {
-                memcpy(session_token, active_connections[i].received_session_token, 16);
-            }
-            break;
+    if (conn->active) {
+        sock = conn->socket;
+        has_token = conn->has_received_token;
+        if (has_token) {
+            memcpy(session_token, conn->received_session_token, 16);
         }
     }
     pthread_mutex_unlock(&peer_mutex);
 
-    // Send using the socket directly (already have the fd)
+    // Send on the connection's own socket, one frame at a time
     const mxd_secrets_t *secrets_peers = mxd_get_secrets();
     int send_result = -1;
-    if (secrets_peers) {
+    if (secrets_peers && sock >= 0) {
         mxd_message_header_t hdr = {
             .magic = secrets_peers->network_magic,
             .type = MXD_MSG_PEERS,
@@ -973,9 +1249,13 @@ static void handle_get_peers_on_socket(int sock, const char *address, uint16_t p
         if (mxd_sha512(response, offset, hdr.checksum) == 0) {
             mxd_wire_header_t wire_hdr;
             header_to_wire(&hdr, &wire_hdr);
-            if (write_n(sock, &wire_hdr, sizeof(wire_hdr)) == 0 &&
-                write_n(sock, response, offset) == 0) {
+            if (write_frame_on_slot((size_t)(conn - active_connections), sock, &wire_hdr, response, offset) == 0) {
                 send_result = 0;
+            } else {
+                // Part of the frame may be on the wire: the connection is over.
+                pthread_mutex_lock(&peer_mutex);
+                retire_connection_locked(conn);
+                pthread_mutex_unlock(&peer_mutex);
             }
         }
     }
@@ -1573,21 +1853,34 @@ static int handle_handshake_message(const char *address, uint16_t port,
                handshake.listen_port, mxd_sig_alg_name(handshake.algo_id), handshake.network_type);
     
     if (conn) {
-        strncpy(conn->address, address, sizeof(conn->address) - 1);
-        conn->address[sizeof(conn->address) - 1] = '\0';
-        conn->peer_listen_port = handshake.listen_port;
-        conn->active = 1;
-        conn->connected_at = time(NULL);
-        conn->last_keepalive_received = time(NULL);
-        conn->keepalive_failures = 0;
-        
-        if (RAND_bytes(conn->sent_session_token, 16) != 1) {
+        uint8_t new_session_token[16];
+        if (RAND_bytes(new_session_token, 16) != 1) {
             MXD_LOG_ERROR("p2p", "Failed to generate session token for %s:%d", address, port);
             return -1;
         }
+
+        // The slot was made active by the thread that accepted or dialled the
+        // connection. It is not made active again here: a connection that was
+        // retired meanwhile stays retired.
+        int sock = -1;
+        pthread_mutex_lock(&peer_mutex);
+        if (address != conn->address) {
+            strncpy(conn->address, address, sizeof(conn->address) - 1);
+            conn->address[sizeof(conn->address) - 1] = '\0';
+        }
+        conn->peer_listen_port = handshake.listen_port;
+        conn->connected_at = time(NULL);
+        conn->last_keepalive_received = time(NULL);
+        conn->keepalive_failures = 0;
+        memcpy(conn->sent_session_token, new_session_token, 16);
         conn->has_sent_token = 1;
         conn->has_received_token = 0;
+        sock = conn->socket;
+        pthread_mutex_unlock(&peer_mutex);
         
+        // A send that fails may have left part of a frame on the wire: the
+        // connection is over, and the caller releases it.
+        int send_failed = 0;
         mxd_handshake_payload_t reply_handshake;
         if (create_signed_handshake(&reply_handshake, NULL, 0) == 0) {
             size_t wire_buf_size = handshake_wire_size(&reply_handshake);
@@ -1597,27 +1890,40 @@ static int handle_handshake_message(const char *address, uint16_t port,
                 return -1;
             }
             size_t wire_len = handshake_to_wire(&reply_handshake, wire_buf, wire_buf_size);
-            if (wire_len > 0 && send_on_socket(conn->socket, MXD_MSG_HANDSHAKE, wire_buf, wire_len) == 0) {
+            if (wire_len == 0) {
+                MXD_LOG_WARN("p2p", "Failed to send HANDSHAKE reply to %s:%d", address, port);
+            } else if (send_on_socket(conn, sock, MXD_MSG_HANDSHAKE, wire_buf, wire_len) != 0) {
+                MXD_LOG_WARN("p2p", "Failed to send HANDSHAKE reply to %s:%d", address, port);
+                send_failed = 1;
+            } else {
                 MXD_LOG_INFO("p2p", "Sent HANDSHAKE reply to %s:%d", address, port);
                 
-                if (send_on_connection(conn, MXD_MSG_SESSION_TOKEN, conn->sent_session_token, 16) == 0) {
+                if (send_on_connection(conn, MXD_MSG_SESSION_TOKEN, new_session_token, 16) == 0) {
                     MXD_LOG_INFO("p2p", "Sent SESSION_TOKEN to %s:%d", address, port);
                 } else {
                     MXD_LOG_ERROR("p2p", "Failed to send SESSION_TOKEN to %s:%d", address, port);
+                    send_failed = 1;
                 }
                 
                 uint16_t my_listen_port = p2p_port;
-                if (send_on_connection(conn, MXD_MSG_GET_PEERS, &my_listen_port, sizeof(uint16_t)) == 0) {
+                if (send_failed) {
+                    // nothing more goes on this socket
+                } else if (send_on_connection(conn, MXD_MSG_GET_PEERS, &my_listen_port, sizeof(uint16_t)) == 0) {
                     MXD_LOG_INFO("p2p", "Sent GET_PEERS to %s:%d over TCP after handshake", address, port);
                 } else {
                     MXD_LOG_DEBUG("p2p", "Failed to send GET_PEERS to %s:%d over TCP", address, port);
+                    send_failed = 1;
                 }
-            } else {
-                MXD_LOG_WARN("p2p", "Failed to send HANDSHAKE reply to %s:%d", address, port);
             }
             free(wire_buf);
         } else {
             MXD_LOG_ERROR("p2p", "Failed to create HANDSHAKE reply for %s:%d", address, port);
+        }
+        if (send_failed) {
+            pthread_mutex_lock(&peer_mutex);
+            retire_connection_locked(conn);
+            pthread_mutex_unlock(&peer_mutex);
+            return -1;
         }
     }
     
@@ -1639,14 +1945,22 @@ static int handle_handshake_message(const char *address, uint16_t port,
     return 0;
 }
 
-static int handle_incoming_message(const char *address, uint16_t port,
+// `conn` is the connection the message arrived on; the caller is its handler
+// thread. It is not looked up by address again: the table may hold another
+// connection for that address by now.
+static int handle_incoming_message(peer_connection_t *conn, const char *address, uint16_t port,
                                  const mxd_message_header_t *header, 
                                  const void *payload) {
     if (!address || !header || !payload) {
         return -1;
     }
 
-    peer_connection_t *conn = find_connection(address, port);
+    // A connection that was retired while this message was being read counts
+    // as no connection, as when it was looked up and not found: a message
+    // that needs the session token is refused and nothing is answered on it.
+    if (conn && !connection_is_active(conn)) {
+        conn = NULL;
+    }
     
     if (validate_message(header, payload, conn) != 0) {
         consecutive_errors++;
@@ -1808,7 +2122,7 @@ static int try_establish_persistent_connection(const char *address, uint16_t por
         return -1;
     }
     size_t wire_len = handshake_to_wire(&handshake, wire_buf, wire_buf_size);
-    if (wire_len == 0 || send_on_socket(sock, MXD_MSG_HANDSHAKE, wire_buf, wire_len) != 0) {
+    if (wire_len == 0 || send_on_socket(NULL, sock, MXD_MSG_HANDSHAKE, wire_buf, wire_len) != 0) {
         MXD_LOG_DEBUG("p2p", "Failed to send HANDSHAKE to %s:%d for persistent connection", address, port);
         free(wire_buf);
         close(sock);
@@ -1865,13 +2179,19 @@ static int try_establish_persistent_connection(const char *address, uint16_t por
     
     pthread_mutex_lock(&peer_mutex);
     
-    int slot = -1;
-    for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
-        if (!active_connections[i].active) {
-            slot = i;
-            break;
-        }
+    // The same limit as for accepted connections (see
+    // MXD_MAX_CLOSING_SLOTS_PER_ADDRESS): the keepalive and connector threads
+    // dial again whenever there is no connection to a peer.
+    if (closing_slots_locked(address) >= MXD_MAX_CLOSING_SLOTS_PER_ADDRESS) {
+        pthread_mutex_unlock(&peer_mutex);
+        MXD_LOG_INFO("p2p", "No slot for a connection to %s:%d (earlier connections of that address are not closed yet)",
+                     address, port);
+        free(payload);
+        close(sock);
+        return -1;
     }
+
+    int slot = find_free_slot_locked();
     
     if (slot == -1) {
         pthread_mutex_unlock(&peer_mutex);
@@ -1881,6 +2201,10 @@ static int try_establish_persistent_connection(const char *address, uint16_t por
         return -1;
     }
     
+    // From here this thread owns the slot and the socket, until the handler
+    // thread takes them over; on failure it releases them itself.
+    active_connections[slot].in_use = 1;
+    active_connections[slot].writers = 0;
     strncpy(active_connections[slot].address, address, sizeof(active_connections[slot].address) - 1);
     active_connections[slot].address[sizeof(active_connections[slot].address) - 1] = '\0';
     active_connections[slot].port = port;
@@ -1903,12 +2227,8 @@ static int try_establish_persistent_connection(const char *address, uint16_t por
     // This will generate our session token and send it to the peer
     if (handle_handshake_message(address, port, payload, header.length, &active_connections[slot]) != 0) {
         MXD_LOG_INFO("p2p", "Handshake validation failed for outbound connection to %s:%d", address, port);
-        pthread_mutex_lock(&peer_mutex);
-        active_connections[slot].active = 0;
-        active_connection_count--;
-        pthread_mutex_unlock(&peer_mutex);
         free(payload);
-        close(sock);
+        release_connection_slot(&active_connections[slot]);
         return -1;
     }
     free(payload);
@@ -1926,11 +2246,9 @@ static int try_establish_persistent_connection(const char *address, uint16_t por
     pthread_attr_init(&thread_attr);
     pthread_attr_setstacksize(&thread_attr, 512 * 1024); // 512KB stack
     if (pthread_create(&thread, &thread_attr, connection_handler, &active_connections[slot]) != 0) {
-        active_connections[slot].active = 0;
-        active_connection_count--;
         pthread_attr_destroy(&thread_attr);
         pthread_mutex_unlock(&peer_mutex);
-        close(sock);
+        release_connection_slot(&active_connections[slot]);
         return -1;
     }
     pthread_detach(thread);
@@ -2086,10 +2404,10 @@ static void* keepalive_thread_func(void* arg) {
                 MXD_LOG_WARN("p2p", "Connection %s:%d silent for %lds (no message or keepalive), shutting down socket",
                            active_connections[i].address, active_connections[i].port,
                            (long)time_since_last_received);
-                // Use shutdown() instead of close() to unblock the connection handler's read_n().
+                // Retire it: shutdown() instead of close() unblocks the connection handler's read_n().
                 // The connection handler thread owns close() — double-close causes fd reuse bugs
                 // that corrupt RocksDB WAL/SST file descriptors.
-                shutdown(active_connections[i].socket, SHUT_RDWR);
+                retire_connection_locked(&active_connections[i]);
             }
         }
         
@@ -2100,8 +2418,14 @@ static void* keepalive_thread_func(void* arg) {
     return NULL;
 }
 
+// The thread that owns one connection: its slot and its socket. Whatever way
+// it ends, it leaves through `done`, where the socket is closed once and the
+// slot is released.
 static void* connection_handler(void* arg) {
     peer_connection_t *conn = (peer_connection_t*)arg;
+    // The socket of this connection for as long as this thread runs: nobody
+    // else closes it or replaces it in the slot.
+    const int sock = conn->socket;
     
     MXD_LOG_INFO("p2p", "Connection handler started for %s:%d (handshake_done=%d)", 
                 conn->address, conn->port, conn->handshake_done);
@@ -2109,9 +2433,7 @@ static void* connection_handler(void* arg) {
     const mxd_secrets_t *secrets = mxd_get_secrets();
     if (!secrets) {
         MXD_LOG_ERROR("p2p", "Secrets not initialized");
-        close(conn->socket);
-        conn->active = 0;
-        return NULL;
+        goto done;
     }
     
     // Skip handshake phase if already completed (for outbound connections)
@@ -2119,87 +2441,67 @@ static void* connection_handler(void* arg) {
         mxd_handshake_payload_t handshake;
         if (create_signed_handshake(&handshake, NULL, 0) != 0) {
             MXD_LOG_ERROR("p2p", "Failed to create signed handshake for %s:%d", conn->address, conn->port);
-            close(conn->socket);
-            conn->active = 0;
-            return NULL;
+            goto done;
         }
         
         size_t wire_buf_size = handshake_wire_size(&handshake);
         uint8_t *wire_buf = malloc(wire_buf_size);
         if (!wire_buf) {
             MXD_LOG_ERROR("p2p", "Failed to allocate wire buffer for handshake");
-            close(conn->socket);
-            conn->active = 0;
-            return NULL;
+            goto done;
         }
         size_t wire_len = handshake_to_wire(&handshake, wire_buf, wire_buf_size);
-        if (wire_len == 0 || send_on_socket(conn->socket, MXD_MSG_HANDSHAKE, wire_buf, wire_len) != 0) {
+        if (wire_len == 0 || send_on_socket(conn, sock, MXD_MSG_HANDSHAKE, wire_buf, wire_len) != 0) {
             MXD_LOG_WARN("p2p", "Failed to send HANDSHAKE to %s:%d", conn->address, conn->port);
             free(wire_buf);
-            close(conn->socket);
-            conn->active = 0;
-            return NULL;
+            goto done;
         }
         free(wire_buf);
         
         MXD_LOG_INFO("p2p", "Sent HANDSHAKE to %s:%d", conn->address, conn->port);
         
         uint8_t header_buffer[92];
-        int read_result = read_n(conn->socket, header_buffer, sizeof(header_buffer));
+        int read_result = read_n(sock, header_buffer, sizeof(header_buffer));
         if (read_result != 0) {
             MXD_LOG_WARN("p2p", "Failed to read HANDSHAKE from %s:%d (v2 protocol requires HANDSHAKE)", 
                        conn->address, conn->port);
-            close(conn->socket);
-            conn->active = 0;
-            return NULL;
+            goto done;
         }
         
         mxd_message_header_t header;
         if (parse_wire_header(header_buffer, &header, secrets->network_magic) != 0) {
             MXD_LOG_WARN("p2p", "Failed to parse header from %s:%d (invalid v2 wire format)", 
                        conn->address, conn->port);
-            close(conn->socket);
-            conn->active = 0;
-            return NULL;
+            goto done;
         }
         
         if (header.type != MXD_MSG_HANDSHAKE) {
             MXD_LOG_WARN("p2p", "Peer %s:%d sent %d instead of HANDSHAKE (v2 protocol violation)",
                        conn->address, conn->port, header.type);
-            close(conn->socket);
-            conn->active = 0;
-            return NULL;
+            goto done;
         }
 
         // Explicit size guard before malloc (C8): defense-in-depth against unchecked network length
         if (header.length > MXD_MAX_MESSAGE_SIZE || header.length == 0) {
             MXD_LOG_WARN("p2p", "Refusing malloc of network-provided length %u from %s:%d", header.length, conn->address, conn->port);
-            close(conn->socket);
-            conn->active = 0;
-            return NULL;
+            goto done;
         }
         uint8_t *payload = malloc(header.length);
         if (!payload) {
             MXD_LOG_ERROR("p2p", "Failed to allocate memory for HANDSHAKE");
-            close(conn->socket);
-            conn->active = 0;
-            return NULL;
+            goto done;
         }
         
-        if (read_n(conn->socket, payload, header.length) != 0) {
+        if (read_n(sock, payload, header.length) != 0) {
             MXD_LOG_WARN("p2p", "Error reading HANDSHAKE payload from %s:%d", conn->address, conn->port);
             free(payload);
-            close(conn->socket);
-            conn->active = 0;
-            return NULL;
+            goto done;
         }
         
         if (handle_handshake_message(conn->address, conn->port, payload, header.length, conn) != 0) {
             MXD_LOG_INFO("p2p", "Handshake validation failed for %s:%d", conn->address, conn->port);
             free(payload);
-            close(conn->socket);
-            conn->active = 0;
-            return NULL;
+            goto done;
         }
         free(payload);
         
@@ -2210,10 +2512,10 @@ static void* connection_handler(void* arg) {
                    conn->address, conn->port);
     }
     
-    while (conn->active && server_running) {
+    while (server_running && connection_is_active(conn)) {
         uint8_t header_buffer[92];
         
-        int read_result = read_n(conn->socket, header_buffer, sizeof(header_buffer));
+        int read_result = read_n(sock, header_buffer, sizeof(header_buffer));
         if (read_result != 0) {
             if (read_result == -2) {
                 MXD_LOG_DEBUG("p2p", "Peer %s:%d closed connection (EOF)", 
@@ -2249,7 +2551,7 @@ static void* connection_handler(void* arg) {
             break;
         }
 
-        int payload_read_result = read_n(conn->socket, payload, header.length);
+        int payload_read_result = read_n(sock, payload, header.length);
         if (payload_read_result != 0) {
             MXD_LOG_WARN("p2p", "Error reading payload from %s:%d: expected=%u bytes, result=%d, errno=%d (%s)", 
                         conn->address, conn->port, header.length, payload_read_result, errno, strerror(errno));
@@ -2261,25 +2563,17 @@ static void* connection_handler(void* arg) {
                     conn->address, conn->port, header.type, header.length);
         
         if (header.type == MXD_MSG_GET_PEERS) {
-            handle_get_peers_on_socket(conn->socket, conn->address, conn->port, payload, header.length);
+            handle_get_peers_on_connection(conn, conn->address, conn->port, payload, header.length);
         } else {
-            handle_incoming_message(conn->address, conn->port, &header, payload);
+            handle_incoming_message(conn, conn->address, conn->port, &header, payload);
         }
         free(payload);
     }
     
+done:
     MXD_LOG_INFO("p2p", "Connection handler stopped for %s:%d", conn->address, conn->port);
 
-    pthread_mutex_lock(&peer_mutex);
-    if (conn->socket >= 0) {
-        close(conn->socket);
-        conn->socket = -1;
-    }
-    if (conn->active) {
-        conn->active = 0;
-        active_connection_count--;
-    }
-    pthread_mutex_unlock(&peer_mutex);
+    release_connection_slot(conn);
 
     return NULL;
 }
@@ -2314,31 +2608,41 @@ static void* server_thread_func(void* arg) {
             continue;
         }
 
+        // Before anything is done for the newcomer: no new slot for an address
+        // that already has its share of retired slots still held by their
+        // threads (see MXD_MAX_CLOSING_SLOTS_PER_ADDRESS).
+        if (closing_slots_locked(client_ip) >= MXD_MAX_CLOSING_SLOTS_PER_ADDRESS) {
+            MXD_LOG_INFO("p2p", "Connection from %s:%d rejected (earlier connections of that address are not closed yet)",
+                         client_ip, client_port);
+            close(client_socket);
+            pthread_mutex_unlock(&peer_mutex);
+            continue;
+        }
+
         // LIVENESS FIX (gossip-dup): an inbound connection from a peer IP that
         // already has an active slot. Previously this was ALWAYS rejected
         // (match-by-IP). When the existing connection is actually dead but the
         // keepalive reaper (MXD_KEEPALIVE_TIMEOUT) has not collected it yet, that
         // forced the peer to keep retrying — the residual "Duplicate connection
         // rejected" churn. Now: if the existing connection is STALE (no keepalive
-        // within the timeout) reap it here and accept the reconnect; a still-live
-        // connection is a genuine duplicate and is rejected. Safe under peer_mutex:
-        // the connection_handler's own teardown also takes peer_mutex and guards on
-        // socket>=0 / active, so setting socket=-1 + active=0 here avoids any
-        // double-close or double-decrement.
+        // within the timeout) retire it here and accept the reconnect; a still-live
+        // connection is a genuine duplicate and is rejected.
+        //
+        // The stale connection is retired, not closed: its handler thread still
+        // holds its slot and its socket, and only that thread closes the socket
+        // and gives the slot back. The new connection gets another slot. Closing
+        // the socket here and handing the same slot to the new connection made
+        // the old handler close the descriptor of the new one, and the new
+        // handler close that number a second time.
         int duplicate_found = 0;
         for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
             if (active_connections[i].active &&
                 strcmp(active_connections[i].address, client_ip) == 0) {
                 time_t idle = time(NULL) - active_connections[i].last_keepalive_received;
-                if (idle > MXD_KEEPALIVE_TIMEOUT) {
+                if (idle > stale_after_s) {
                     MXD_LOG_INFO("p2p", "Reaping stale connection from %s (idle %lds), accepting reconnect",
                                  client_ip, (long)idle);
-                    if (active_connections[i].socket >= 0) {
-                        close(active_connections[i].socket);
-                        active_connections[i].socket = -1;  // handler will skip its close
-                    }
-                    active_connections[i].active = 0;        // handler will skip its count decrement
-                    active_connection_count--;
+                    retire_connection_locked(&active_connections[i]);
                 } else {
                     duplicate_found = 1;  // existing connection is live — genuine duplicate
                 }
@@ -2353,13 +2657,9 @@ static void* server_thread_func(void* arg) {
             continue;
         }
         
-        int slot = -1;
-        for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
-            if (!active_connections[i].active) {
-                slot = i;
-                break;
-            }
-        }
+        // A slot whose connection was retired stays taken until its handler
+        // thread has released it.
+        int slot = find_free_slot_locked();
         
         if (slot < 0) {
             MXD_LOG_WARN("p2p", "Max connections reached, rejecting connection");
@@ -2381,7 +2681,19 @@ static void* server_thread_func(void* arg) {
         timeout.tv_usec = 0;
         setsockopt(client_socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 
+        // The same send timeout as on the connections this node dials. An
+        // accepted socket had none, so a peer that connected and then stopped
+        // reading held every thread that sent to it. write_until() bounds every
+        // send by itself; where it cannot avoid blocking in send(), this is the
+        // limit of that call.
+        struct timeval snd_timeout;
+        snd_timeout.tv_sec = 5;
+        snd_timeout.tv_usec = 0;
+        setsockopt(client_socket, SOL_SOCKET, SO_SNDTIMEO, &snd_timeout, sizeof(snd_timeout));
+
         time_t now = time(NULL);
+        active_connections[slot].in_use = 1;
+        active_connections[slot].writers = 0;
         active_connections[slot].socket = client_socket;
         strncpy(active_connections[slot].address, client_ip, sizeof(active_connections[slot].address) - 1);
         active_connections[slot].port = client_port;
@@ -2403,8 +2715,12 @@ static void* server_thread_func(void* arg) {
         if (pthread_create(&connection_threads[slot], &conn_attr, connection_handler, &active_connections[slot]) != 0) {
             MXD_LOG_ERROR("p2p", "Failed to create connection thread");
             pthread_attr_destroy(&conn_attr);
+            // No handler thread exists and peer_mutex was held throughout, so
+            // nobody else has seen this slot: close and free it here.
             close(client_socket);
+            active_connections[slot].socket = -1;
             active_connections[slot].active = 0;
+            active_connections[slot].in_use = 0;
         } else {
             pthread_detach(connection_threads[slot]);
             pthread_attr_destroy(&conn_attr);
@@ -2486,8 +2802,19 @@ int mxd_init_p2p(uint16_t port, uint8_t algo_id, const uint8_t* public_key, cons
         }
     }
     
-    memset(active_connections, 0, sizeof(active_connections));
+    // A slot that a connection thread of an earlier run still owns is left to
+    // that thread: clearing it would make the thread close descriptor 0.
+    pthread_once(&conn_write_mutex_once, init_conn_write_mutexes);
+    pthread_mutex_lock(&peer_mutex);
+    for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
+        if (active_connections[i].in_use) {
+            retire_connection_locked(&active_connections[i]);
+        } else {
+            memset(&active_connections[i], 0, sizeof(active_connections[i]));
+        }
+    }
     active_connection_count = 0;
+    pthread_mutex_unlock(&peer_mutex);
     
     memset(manual_peers, 0, sizeof(manual_peers));
     manual_peer_count = 0;
@@ -2652,8 +2979,8 @@ int mxd_stop_p2p(void) {
     // Direct close() here races with connection handlers and causes fd reuse corruption.
     pthread_mutex_lock(&peer_mutex);
     for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
-        if (active_connections[i].active && active_connections[i].socket >= 0) {
-            shutdown(active_connections[i].socket, SHUT_RDWR);
+        if (active_connections[i].in_use) {
+            retire_connection_locked(&active_connections[i]);
         }
     }
     pthread_mutex_unlock(&peer_mutex);
@@ -2671,6 +2998,33 @@ int mxd_stop_p2p(void) {
     if (peer_connector_thread_created) {
         pthread_join(peer_connector_thread, NULL);
         peer_connector_thread_created = 0;
+    }
+
+    // The connection threads are detached. Give them a moment to close their
+    // sockets and release their slots; one that is still busy with a message
+    // keeps its slot and releases it when it is done.
+    {
+        uint64_t until_ms = monotonic_ms() + 2000;
+        for (;;) {
+            int owned = 0;
+            pthread_mutex_lock(&peer_mutex);
+            for (size_t i = 0; i < MXD_MAX_PEERS; i++) {
+                if (active_connections[i].in_use) {
+                    // Also a connection accepted or dialled while the server was stopping.
+                    retire_connection_locked(&active_connections[i]);
+                    owned++;
+                }
+            }
+            pthread_mutex_unlock(&peer_mutex);
+            if (owned == 0) {
+                break;
+            }
+            if (monotonic_ms() >= until_ms) {
+                MXD_LOG_WARN("p2p", "%d connection thread(s) still running at stop", owned);
+                break;
+            }
+            usleep(10000); // 10ms
+        }
     }
     
     mxd_replay_cleanup();

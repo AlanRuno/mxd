@@ -344,6 +344,44 @@ target_link_libraries(mxd_sync_pending_blocks_tests
 add_test(NAME sync_pending_blocks_tests COMMAND mxd_sync_pending_blocks_tests)
 set_tests_properties(sync_pending_blocks_tests PROPERTIES TIMEOUT 300 ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
 
+# P2P sends: a write to a peer gives up when the peer does not read, after a
+# stall limit and in any case at its budget (TCP sockets over loopback, with a
+# peer that reads, never reads, reads too slowly, reads slowly but steadily,
+# or has closed).
+add_executable(mxd_p2p_send_budget_tests
+    test_p2p_send_budget.c
+)
+
+target_link_libraries(mxd_p2p_send_budget_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+    pthread
+)
+
+add_test(NAME p2p_send_budget_tests COMMAND mxd_p2p_send_budget_tests)
+set_tests_properties(p2p_send_budget_tests PROPERTIES TIMEOUT 300 ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
+# P2P connection slots: a slot and its socket have one owner. A node in this
+# process, plain TCP peers and a second node in a child process: a silent
+# connection that gives way to a new one, a peer that never reads, one that
+# reads slowly, many of them at once while other threads send, frames from
+# several threads that must arrive whole, connections whose threads are busy,
+# stop and start.
+add_executable(mxd_p2p_connection_slots_tests
+    test_p2p_connection_slots.c
+)
+
+target_link_libraries(mxd_p2p_connection_slots_tests
+    mxd
+    ${OPENSSL_LIBRARIES}
+    sodium
+    pthread
+)
+
+add_test(NAME p2p_connection_slots_tests COMMAND mxd_p2p_connection_slots_tests)
+set_tests_properties(p2p_connection_slots_tests PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77 ENVIRONMENT "MXD_ENABLE_PEER_CONNECTOR=0")
+
 # Mempool policy: one pending spender per output, expiry after
 # MXD_MEMPOOL_MAX_AGE_SEC (driven by the consensus tick), and entries that
 # leave the mempool release all their memory.

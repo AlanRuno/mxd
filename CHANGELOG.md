@@ -10,6 +10,74 @@ implementation. Wire-format and consensus rules follow their own per-spec
 versioning (see each `MXD-XX` document's change log). Repository-level
 versions track the C library and tooling as a whole.
 
+## [0.5.2] — One owner per P2P connection, sends with a time limit
+
+The code behind the five mainnet validators since 2026-12-29. No consensus rule, wire
+format or acceptance rule changes: a v0.5.1 node follows the same chain and validators can
+be upgraded one at a time. This release closes the two issues listed under Security, which
+affect v0.5.1 and earlier. Each one is closed on a node once that node runs this release.
+Part of the second one remains, and its entry says which.
+
+### Fixed
+
+- **Two threads that sent to the same peer could mix their frames (`src/mxd_p2p.c`):** the
+  header and the payload of a frame were written with two calls and nothing kept another
+  thread from writing to the same socket in between. The peer then lost the framing and
+  dropped the connection. Frames to one peer are now written one at a time.
+- **A received message was matched to a connection by the address of its sender
+  (`src/mxd_p2p.c`):** the thread of a connection looked the connection up again for every
+  message, and could be given another one from the same address. The session token of a
+  message is now checked against the connection it arrived on, and its arrival is recorded
+  there.
+- **Stopping the P2P layer left connection threads behind (`src/mxd_p2p.c`):**
+  `mxd_stop_p2p` shut the sockets down and returned while the threads of those connections
+  were still closing them, and a later `mxd_init_p2p` cleared the table under them. Stop now
+  waits (up to two seconds) for every connection to be closed and released, and init no
+  longer clears a slot that a thread still owns.
+
+### Security
+
+- **A silent connection that gave way to a new one made the node close descriptors it did
+  not own (`src/mxd_p2p.c`):** when a connection had been silent for more than 45 seconds
+  and a new one arrived from the same address, the accept thread closed the socket of the
+  old connection and gave its slot to the new one. The thread of the old connection was
+  still running on that slot: when it ended, it closed the socket it found there, which was
+  the socket of the new connection, and the thread of the new connection later closed the
+  same number once more. By then the number could belong to a file of the database. In the
+  reporter's tests the node could no longer write to its database and applied no more
+  blocks until it was restarted. A TCP connection to the P2P port was enough, without a
+  handshake; it also took traffic, for the database to open a file at that moment. A
+  connection slot and its socket now have one owner, the thread of that connection, which
+  closes the socket once and then gives the slot back. Any other thread that wants a
+  connection gone shuts its socket down and leaves the rest to the owner, a slot is not
+  given to a new connection before its owner has released it, and a thread that sends on a
+  connection it does not own is counted, so that the socket is not closed while it writes.
+  Since a slot now stays taken while its thread is busy, an address that has two such slots
+  (retired, and still held by their threads) gets no new one, accepted or dialled, until one
+  of them is released. It takes the P2P port: a network whose validators accept P2P
+  connections only from each other is not exposed to outsiders.
+  Affects v0.5.1 and earlier. Test: `tests/test_p2p_connection_slots.c`. Reported privately
+  by **nonbangkok** on 2026-12-28.
+- **A peer that stopped reading held the thread that sent to it (`src/mxd_p2p.c`):** blocks,
+  signatures and transactions are sent to each peer in turn by the thread that has them,
+  with a blocking `send()`. The connections a node dials have a send timeout; the ones it
+  accepts had none. A peer that connected, completed the handshake and then read nothing
+  held whichever thread sent to it next (the consensus thread, the signing code or the HTTP
+  thread) for as long as it stayed connected. In the reporter's tests, one such connection
+  to every validator kept new blocks from reaching all nodes until the peer hung up. Every
+  frame is now written within limits: the send fails when the socket has accepted no byte
+  for 5 seconds, and in any case when the budget of the frame is spent (10 seconds, plus
+  the time its payload takes at 64 KiB per second: 26 seconds for a full 1 MiB frame).
+  Accepted sockets get the send timeout of dialled ones, and a connection on which a send
+  failed is dropped, during the handshake as well, because part of a frame may already be
+  on the wire. What remains: the thread that has the data still does the writing. A peer
+  that stops reading costs each thread that sends to it up to the 5 seconds before its
+  connection is dropped, it can connect again and do the same, several such peers add up,
+  and a peer that reads just fast enough can use the whole budget of every frame. A send
+  queue for each peer would remove that and is a larger change. It takes the P2P port, as
+  above. Affects v0.5.1 and earlier. Tests: `tests/test_p2p_send_budget.c`,
+  `tests/test_p2p_connection_slots.c`. Reported privately by **nonbangkok** on 2026-12-28.
+
 ## [0.5.1] — Blocks that fit one P2P message, block sync under a lock
 
 The code behind the five mainnet validators since 2026-12-27. No consensus rule, wire
